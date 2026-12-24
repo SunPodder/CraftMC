@@ -89,10 +89,35 @@ enum Top {
         #[command(subcommand)]
         command: Profile,
     },
+    #[command(
+        about = "Add compatible Modrinth projects and their required dependencies to the active profile"
+    )]
+    Add {
+        #[arg(
+            required = true,
+            value_name = "PROJECT",
+            help = "Modrinth project slug or ID"
+        )]
+        projects: Vec<String>,
+        #[arg(long, help = "Also install optional dependencies recursively")]
+        optional: bool,
+    },
+    #[command(about = "Remove managed Modrinth projects from the active profile")]
+    Rm {
+        #[arg(
+            required = true,
+            value_name = "PROJECT",
+            help = "Previously added project slug or ID"
+        )]
+        projects: Vec<String>,
+    },
     #[command(about = "Launch a profile using its offline username")]
     Launch {
-        #[arg(value_name = "PROFILE", help = "Name of an existing profile")]
-        name: String,
+        #[arg(
+            value_name = "PROFILE",
+            help = "Profile name; defaults to the active profile"
+        )]
+        name: Option<String>,
         #[arg(
             long,
             value_name = "USERNAME",
@@ -121,35 +146,54 @@ enum Profile {
     },
     #[command(about = "List profile names")]
     List,
-    #[command(about = "Show a profile's version, username, and enabled components")]
-    Show {
-        #[arg(value_name = "NAME")]
+    #[command(about = "Select the active profile")]
+    Use {
+        #[arg(value_name = "NAME", help = "Existing profile to select")]
         name: String,
     },
-    #[command(about = "Change a profile to another installed version")]
+    #[command(about = "Show a profile's version, username, and enabled components")]
+    Show {
+        #[arg(
+            value_name = "NAME",
+            help = "Profile name; defaults to the active profile"
+        )]
+        name: Option<String>,
+    },
+    #[command(
+        about = "Change a profile to another installed version",
+        allow_missing_positional = true
+    )]
     SetVersion {
-        #[arg(value_name = "NAME")]
-        name: String,
-        #[arg(value_name = "VERSION_ID")]
+        #[arg(
+            value_name = "NAME",
+            help = "Profile name; defaults to the active profile"
+        )]
+        name: Option<String>,
+        #[arg(
+            value_name = "VERSION_ID",
+            help = "Already-installed Minecraft version"
+        )]
         version: String,
     },
     #[command(about = "Delete a profile and its private game directory (not shared files)")]
     Delete {
-        #[arg(value_name = "NAME")]
-        name: String,
+        #[arg(
+            value_name = "NAME",
+            help = "Profile name; defaults to the active profile"
+        )]
+        name: Option<String>,
     },
-    #[command(about = "Enable or disable the stable Fabric loader for a profile")]
+    #[command(
+        about = "Enable or disable the stable Fabric loader for a profile",
+        allow_missing_positional = true
+    )]
     Fabric {
-        #[arg(value_name = "NAME")]
-        name: String,
+        #[arg(
+            value_name = "NAME",
+            help = "Profile name; defaults to the active profile"
+        )]
+        name: Option<String>,
         #[arg(help = "enable selects/caches a compatible stable loader; disable selects vanilla")]
-        action: Toggle,
-    },
-    #[command(about = "Enable or disable Iris in a profile's mods directory (requires Fabric)")]
-    Iris {
-        #[arg(value_name = "NAME")]
-        name: String,
-        #[arg(help = "enable also enables Fabric; disable removes only the managed Iris JAR")]
         action: Toggle,
     },
 }
@@ -158,7 +202,7 @@ enum Toggle {
     Enable,
     Disable,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct ProfileData {
     version: String,
     username: String,
@@ -210,6 +254,7 @@ impl Client {
                 .replacen("https://meta.fabricmc.net", b, 1)
                 .replacen("https://maven.fabricmc.net", b, 1)
                 .replacen("https://api.modrinth.com", b, 1)
+                .replacen("https://cdn.modrinth.com", b, 1)
         } else {
             url.into()
         };
@@ -308,6 +353,9 @@ fn download_with_progress(
     let sequence = NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp-{}-{sequence}", std::process::id()));
     let result = (|| -> Result<()> {
+        if let Some(progress) = progress.as_mut() {
+            progress.connecting();
+        }
         let mut response = c.response(url)?;
         if let Some(progress) = progress.as_mut() {
             progress.response_size(size.or_else(|| response.content_length()));
@@ -632,18 +680,18 @@ fn mcmeta(id: &str) -> Result<Value> {
             .join(format!("{id}.json")),
     )?)?)
 }
-fn fabric_loader(c: &Client, mc: &str) -> Result<(String, Value)> {
-    let a = c.json(&format!(
-        "https://meta.fabricmc.net/v2/versions/loader/{mc}"
-    ))?;
+fn fabric_loader(c: &Client, mc: &str, progress: &mut InstallProgress) -> Result<(String, Value)> {
+    let url = format!("https://meta.fabricmc.net/v2/versions/loader/{mc}");
+    progress.resolving("Fetching Fabric loaders", Some(&url));
+    let a = c.json(&url)?;
     let x = a
         .as_array()
         .and_then(|a| a.iter().find(|x| x["loader"]["stable"] == true))
         .ok_or_else(|| anyhow!("no stable Fabric loader for Minecraft {mc}"))?;
     let loader = x["loader"]["version"].as_str().unwrap().to_string();
-    let profile = c.json(&format!(
-        "https://meta.fabricmc.net/v2/versions/loader/{mc}/{loader}/profile/json"
-    ))?;
+    let url = format!("https://meta.fabricmc.net/v2/versions/loader/{mc}/{loader}/profile/json");
+    progress.resolving("Fetching Fabric profile", Some(&url));
+    let profile = c.json(&url)?;
     Ok((loader, profile))
 }
 fn fabric_coordinate(name: &str) -> Result<(PathBuf, String)> {
@@ -710,44 +758,424 @@ fn fabric_library(library: &Value) -> Result<(PathBuf, String, Option<&str>, Opt
     Ok((relative, url, None, None))
 }
 fn enable_fabric(c: &Client, p: &mut ProfileData) -> Result<()> {
-    let (_, v) = fabric_loader(c, &p.version)?;
+    let mut progress = InstallProgress::with_title("Installing Fabric for Minecraft", &p.version)?;
+    let (_, v) = fabric_loader(c, &p.version, &mut progress)?;
     let path = root()?
         .join("store/fabric")
         .join(format!("{}.json", p.version));
     let store = root()?.join("store");
-    for library in v["libraries"].as_array().into_iter().flatten() {
-        let (relative, url, sha, size) = fabric_library(library)?;
-        download(c, &url, &store.join("libraries").join(relative), sha, size)?;
+    let libraries = v["libraries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(fabric_library)
+        .collect::<Result<Vec<_>>>()?;
+    progress.plan(libraries.iter().map(|(_, _, _, size)| *size));
+    for (relative, url, sha, size) in libraries {
+        let label = relative.to_string_lossy();
+        download_with_progress(
+            c,
+            &url,
+            &store.join("libraries").join(&relative),
+            sha,
+            size,
+            &label,
+            Some(&progress),
+        )?;
     }
+    progress.verifying();
     atomic(&path, &serde_json::to_vec(&v)?)?;
     p.fabric = true;
+    progress.finish();
     Ok(())
 }
-fn iris(c: &Client, p: &ProfileData) -> Result<(String, Vec<u8>)> {
-    let url = format!(
-        "https://api.modrinth.com/v2/project/iris/version?game_versions=[\"{}\"]&loaders=[\"fabric\"]",
-        p.version
-    );
-    let a = c.json(&url)?;
-    let x = a
-        .as_array()
-        .and_then(|a| a.iter().find(|x| x["version_type"] == "release"))
-        .ok_or_else(|| anyhow!("no stable Iris version compatible with {}", p.version))?;
-    let f = x["files"]
-        .as_array()
-        .and_then(|a| a.iter().find(|f| f["primary"] == true).or(a.first()))
-        .ok_or_else(|| anyhow!("Iris release has no file"))?;
-    let bytes = c.get(
-        f["url"]
-            .as_str()
-            .ok_or_else(|| anyhow!("Iris URL missing"))?,
-    )?;
-    let sha = f.pointer("/hashes/sha1").and_then(Value::as_str);
-    if sha.is_some_and(|s| !hex::encode(Sha1::digest(&bytes)).eq_ignore_ascii_case(s)) {
-        bail!("Iris artifact verification failed")
-    }
-    Ok((f["filename"].as_str().unwrap_or("iris.jar").into(), bytes))
+#[derive(Clone, Serialize, Deserialize)]
+struct ManagedProject {
+    id: String,
+    slug: String,
+    category: String,
+    filename: String,
+    sha1: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    version_id: Option<String>,
 }
+
+fn clear_removed_legacy_iris(name: &str, profile: &mut ProfileData) -> Result<()> {
+    if !profile.iris && profile.managed_iris.is_none() {
+        return Ok(());
+    }
+    let file = profile.managed_iris.as_deref().context(
+        "legacy Iris is enabled but its filename is unknown; inspect the profile's mods directory and remove Iris, then clear the iris and managed_iris fields in profile.json",
+    )?;
+    if file.is_empty()
+        || Path::new(file).file_name().and_then(|s| s.to_str()) != Some(file)
+        || file.contains('\\')
+    {
+        bail!(
+            "invalid legacy Iris filename in profile.json; inspect the mods directory and correct the metadata manually"
+        )
+    }
+    let path = profile_path(name)?.join("game/mods").join(file);
+    match fs::symlink_metadata(&path) {
+        Ok(_) => bail!(
+            "legacy Iris file {} must be removed manually before changing Minecraft version or disabling Fabric; you can then add Iris again with `icraftmc add iris`",
+            path.display()
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    profile.iris = false;
+    profile.managed_iris = None;
+    Ok(())
+}
+
+fn active_profile(name: Option<String>) -> Result<String> {
+    let name = match name {
+        Some(name) => name,
+        None => fs::read_to_string(root()?.join("active-profile"))
+            .context("no active profile; select one with `icraftmc profile use NAME`")?
+            .trim()
+            .to_owned(),
+    };
+    load(&name)?;
+    Ok(name)
+}
+
+fn managed_projects(name: &str) -> Result<Vec<ManagedProject>> {
+    let path = profile_path(name)?.join("modrinth.json");
+    match fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn save_managed(name: &str, projects: &[ManagedProject]) -> Result<()> {
+    atomic(
+        &profile_path(name)?.join("modrinth.json"),
+        &serde_json::to_vec_pretty(projects)?,
+    )
+}
+
+fn managed_paths(name: &str, project: &ManagedProject) -> Result<(PathBuf, PathBuf)> {
+    let directory = match project.category.as_str() {
+        "mod" => "mods",
+        "resourcepack" => "resourcepacks",
+        "shader" => "shaderpacks",
+        _ => bail!("invalid managed project category"),
+    };
+    if project.filename.is_empty()
+        || Path::new(&project.filename)
+            .file_name()
+            .and_then(|s| s.to_str())
+            != Some(&project.filename)
+        || project.filename.contains('\\')
+        || project.sha1.len() != 40
+        || !project.sha1.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        bail!("invalid managed project metadata")
+    }
+    Ok((
+        profile_path(name)?
+            .join("game")
+            .join(directory)
+            .join(&project.filename),
+        root()?.join("store/modrinth").join(&project.sha1),
+    ))
+}
+
+struct PlannedProject {
+    project: ManagedProject,
+    url: String,
+    size: Option<u64>,
+}
+
+fn compatible_version(version: &Value, profile: &ProfileData, category: &str) -> bool {
+    version["game_versions"].as_array().is_some_and(|a| {
+        a.iter()
+            .any(|v| v.as_str() == Some(profile.version.as_str()))
+    }) && (category != "mod"
+        || version["loaders"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v == "fabric")))
+}
+
+fn resolve_project(
+    c: &Client,
+    profile: &ProfileData,
+    query: &str,
+    pinned: Option<&str>,
+    dependency: bool,
+    optional: bool,
+    existing: &[ManagedProject],
+    planned: &mut Vec<PlannedProject>,
+    progress: &mut InstallProgress,
+) -> Result<()> {
+    validate_name(query).context("invalid Modrinth project identifier")?;
+    let url = format!("https://api.modrinth.com/v2/project/{query}");
+    progress.resolving("Fetching project metadata", Some(&url));
+    let metadata = c
+        .json(&url)
+        .with_context(|| format!("cannot fetch required project {query}"))?;
+    let id = metadata["id"]
+        .as_str()
+        .context("Modrinth project ID missing")?;
+    let slug = metadata["slug"]
+        .as_str()
+        .context("Modrinth project slug missing")?;
+    let category = metadata["project_type"]
+        .as_str()
+        .context("Modrinth project type missing")?;
+    match category {
+        "mod" if !profile.fabric => {
+            bail!("project {slug} is a mod; enable Fabric for this profile first")
+        }
+        "mod" | "resourcepack" | "shader" => (),
+        "datapack" => {
+            bail!("datapacks are world-specific and cannot be installed at profile level")
+        }
+        _ => bail!("unsupported Modrinth project type: {category}"),
+    }
+    if dependency && category != "mod" {
+        bail!("required dependency {slug} is not a mod");
+    }
+    if let Some(selected) = planned.iter().find(|p| p.project.id == id) {
+        if pinned.is_some_and(|v| selected.project.version_id.as_deref() != Some(v)) {
+            bail!("conflicting required versions of {slug}");
+        }
+        return Ok(());
+    }
+    let installed = existing.iter().find(|p| p.id == id);
+    let version = if let Some(version_id) = pinned {
+        validate_name(version_id).context("invalid required version ID")?;
+        let url = format!("https://api.modrinth.com/v2/version/{version_id}");
+        progress.resolving("Fetching required release", Some(&url));
+        let version = c
+            .json(&url)
+            .with_context(|| format!("cannot fetch required version {version_id} of {slug}"))?;
+        if version["id"].as_str() != Some(version_id) || version["project_id"].as_str() != Some(id)
+        {
+            bail!("required version {version_id} does not belong to {slug}");
+        }
+        if !compatible_version(&version, profile, category) {
+            bail!(
+                "required version {version_id} of {slug} is incompatible with Minecraft {} and Fabric",
+                profile.version
+            );
+        }
+        version
+    } else {
+        let url = format!("https://api.modrinth.com/v2/project/{id}/version");
+        progress.resolving("Fetching compatible releases", Some(&url));
+        let versions = c
+            .json(&url)
+            .with_context(|| format!("cannot fetch releases of {slug}"))?;
+        let versions = versions
+            .as_array()
+            .context("invalid Modrinth versions response")?;
+        if let Some(installed) = installed {
+            versions.iter().find(|v| {
+                compatible_version(v, profile, category) && v["files"].as_array().is_some_and(|files| files.iter().any(|f| f.pointer("/hashes/sha1").and_then(Value::as_str).is_some_and(|hash| hash.eq_ignore_ascii_case(&installed.sha1))))
+            }).cloned().ok_or_else(|| anyhow!("installed dependency {slug} has no compatible release; remove it before adding this project"))?
+        } else {
+            versions
+                .iter()
+                .find(|v| {
+                    v["version_type"] == "release" && compatible_version(v, profile, category)
+                })
+                .cloned()
+                .ok_or_else(|| {
+                    anyhow!(
+                        "no stable compatible release of {slug} for Minecraft {}",
+                        profile.version
+                    )
+                })?
+        }
+    };
+    let file = version["files"]
+        .as_array()
+        .and_then(|a| {
+            installed
+                .and_then(|p| {
+                    a.iter().find(|f| {
+                        f.pointer("/hashes/sha1")
+                            .and_then(Value::as_str)
+                            .is_some_and(|hash| hash.eq_ignore_ascii_case(&p.sha1))
+                    })
+                })
+                .or_else(|| a.iter().find(|f| f["primary"] == true))
+                .or_else(|| a.first())
+        })
+        .context("Modrinth release has no file")?;
+    let filename = file["filename"]
+        .as_str()
+        .context("Modrinth filename missing")?;
+    let sha1 = file
+        .pointer("/hashes/sha1")
+        .and_then(Value::as_str)
+        .context("Modrinth SHA-1 missing")?
+        .to_ascii_lowercase();
+    if let Some(installed) = installed {
+        if installed.sha1 != sha1
+            || pinned.is_some_and(|v| installed.version_id.as_deref().is_some_and(|id| id != v))
+        {
+            bail!("installed dependency {slug} conflicts with the required version");
+        }
+    }
+    let project = ManagedProject {
+        id: id.into(),
+        slug: slug.into(),
+        category: category.into(),
+        filename: filename.into(),
+        sha1,
+        version_id: version["id"].as_str().map(str::to_owned),
+    };
+    let url = file["url"]
+        .as_str()
+        .context("Modrinth download URL missing")?
+        .to_owned();
+    let size = file["size"].as_u64();
+    let dependencies = version["dependencies"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    planned.push(PlannedProject { project, url, size });
+    for dep in dependencies.iter().filter(|d| {
+        d["dependency_type"] == "required" || (optional && d["dependency_type"] == "optional")
+    }) {
+        let pin = dep["version_id"].as_str();
+        let project_id = match dep["project_id"].as_str() {
+            Some(id) => id.to_owned(),
+            None => {
+                let version_id =
+                    pin.context("required dependency has neither a project ID nor version ID")?;
+                validate_name(version_id).context("invalid required version ID")?;
+                let url = format!("https://api.modrinth.com/v2/version/{version_id}");
+                progress.resolving("Fetching required release", Some(&url));
+                let version = c
+                    .json(&url)
+                    .with_context(|| format!("cannot fetch required version {version_id}"))?;
+                version["project_id"]
+                    .as_str()
+                    .context("required version project ID missing")?
+                    .to_owned()
+            }
+        };
+        resolve_project(
+            c,
+            profile,
+            &project_id,
+            pin,
+            true,
+            optional,
+            existing,
+            planned,
+            progress,
+        )
+        .with_context(|| format!("required dependency of {slug}"))?;
+    }
+    Ok(())
+}
+
+fn add_project(c: &Client, name: &str, query: &str, optional: bool) -> Result<()> {
+    let profile = load(name)?;
+    let mut projects = managed_projects(name)?;
+    let mut progress = InstallProgress::with_title("Resolving Modrinth project", query)?;
+    let mut planned = Vec::new();
+    resolve_project(
+        c,
+        &profile,
+        query,
+        None,
+        false,
+        optional,
+        &projects,
+        &mut planned,
+        &mut progress,
+    )?;
+    let mut links = Vec::new();
+    for item in &planned {
+        let installed = projects.iter().find(|p| p.id == item.project.id);
+        let (link, store) = managed_paths(name, installed.unwrap_or(&item.project))?;
+        if installed.is_some() {
+            if fs::read_link(&link).ok().as_deref() != Some(store.as_path()) {
+                bail!(
+                    "installed dependency {} has a missing or modified file {}",
+                    item.project.slug,
+                    link.display()
+                );
+            }
+            continue;
+        }
+        if fs::symlink_metadata(&link).is_ok()
+            || links
+                .iter()
+                .any(|(path, _): &(PathBuf, PathBuf)| path == &link)
+        {
+            bail!("refusing to overwrite {}", link.display());
+        }
+        links.push((link, store));
+    }
+    progress.plan(planned.iter().map(|item| item.size));
+    for item in &planned {
+        let (_, store) = managed_paths(name, &item.project)?;
+        download_with_progress(
+            c,
+            &item.url,
+            &store,
+            Some(&item.project.sha1),
+            item.size,
+            &item.project.filename,
+            Some(&progress),
+        )?;
+    }
+    let mut created = Vec::new();
+    let result: Result<()> = (|| {
+        for (link, store) in &links {
+            fs::create_dir_all(link.parent().unwrap())?;
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(store, link)?;
+            #[cfg(windows)]
+            std::os::windows::fs::symlink_file(store, link)?;
+            created.push(link);
+        }
+        let additions: Vec<_> = planned
+            .into_iter()
+            .filter(|item| !projects.iter().any(|p| p.id == item.project.id))
+            .map(|item| item.project)
+            .collect();
+        projects.extend(additions);
+        save_managed(name, &projects)
+    })();
+    if let Err(error) = result {
+        for link in created {
+            let _ = fs::remove_file(link);
+        }
+        return Err(error);
+    }
+    progress.finish();
+    Ok(())
+}
+
+fn remove_project(name: &str, query: &str) -> Result<()> {
+    let mut projects = managed_projects(name)?;
+    let index = projects
+        .iter()
+        .position(|p| p.id == query || p.slug.eq_ignore_ascii_case(query))
+        .ok_or_else(|| anyhow!("project {query} is not managed by this profile"))?;
+    let (link, store) = managed_paths(name, &projects[index])?;
+    match fs::read_link(&link) {
+        Ok(target) if target == store => fs::remove_file(&link)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        _ => bail!(
+            "refusing to remove modified or unmanaged file {}",
+            link.display()
+        ),
+    }
+    projects.remove(index);
+    save_managed(name, &projects)
+}
+
 fn os_name() -> &'static str {
     if cfg!(target_os = "windows") {
         "windows"
@@ -1258,8 +1686,7 @@ fn main() -> Result<()> {
                         version,
                         username,
                         fabric: false,
-                        iris: false,
-                        managed_iris: None,
+                        ..Default::default()
                     },
                 )?;
                 println!("Created {name}")
@@ -1275,97 +1702,83 @@ fn main() -> Result<()> {
                     }
                 }
             }
-            Profile::Show { name } => println!("{}", serde_json::to_string_pretty(&load(&name)?)?),
+            Profile::Use { name } => {
+                load(&name)?;
+                atomic(&root()?.join("active-profile"), name.as_bytes())?;
+                println!("Active profile: {name}");
+            }
+            Profile::Show { name } => {
+                let name = active_profile(name)?;
+                println!("{}", serde_json::to_string_pretty(&load(&name)?)?);
+            }
             Profile::SetVersion { name, version } => {
+                let name = active_profile(name)?;
                 let mut p = load(&name)?;
-                if !installed(&version)? {
-                    bail!("version {version} is not fully installed")
+                if p.version != version {
+                    clear_removed_legacy_iris(&name, &mut p)?;
                 }
-                let mut replacement = None;
+                {
+                    let mut progress =
+                        InstallProgress::with_title("Checking Minecraft version", &version)?;
+                    progress.checking_installation();
+                    if !installed(&version)? {
+                        bail!("version {version} is not fully installed")
+                    }
+                    progress.finish_check();
+                }
+                if p.version != version && !managed_projects(&name)?.is_empty() {
+                    bail!(
+                        "remove managed projects before changing Minecraft versions, then add compatible releases again"
+                    )
+                }
                 if p.fabric {
                     let mut candidate = ProfileData {
                         version: version.clone(),
                         ..p.clone()
                     };
                     enable_fabric(&c, &mut candidate)?;
-                    if p.iris {
-                        let candidate = ProfileData {
-                            version: version.clone(),
-                            ..p.clone()
-                        };
-                        let (_, bytes) = iris(&c, &candidate)?;
-                        let file = format!(
-                            "icraftmc-iris-{}.jar",
-                            &hex::encode(Sha1::digest(&bytes))[..16]
-                        );
-                        let path = profile_path(&name)?.join("game/mods").join(&file);
-                        atomic(&path, &bytes)?;
-                        replacement = Some((file, path));
-                    }
                 }
-                let old_managed = p.managed_iris.clone();
                 p.version = version;
-                if let Some((file, _)) = &replacement {
-                    p.managed_iris = Some(file.clone());
-                }
-                if let Err(e) = save(&name, &p) {
-                    if let Some((_, path)) = replacement {
-                        let old_path = old_managed
-                            .as_ref()
-                            .map(|old| profile_path(&name).map(|d| d.join("game/mods").join(old)))
-                            .transpose()?;
-                        if old_path.as_ref() != Some(&path) {
-                            let _ = fs::remove_file(path);
-                        }
-                    }
-                    return Err(e);
-                }
-                if let Some(old) = old_managed.filter(|old| Some(old) != p.managed_iris.as_ref()) {
-                    let _ = fs::remove_file(profile_path(&name)?.join("game/mods").join(old));
+                save(&name, &p)?;
+            }
+            Profile::Delete { name } => {
+                let name = active_profile(name)?;
+                fs::remove_dir_all(profile_path(&name)?)?;
+                let active = root()?.join("active-profile");
+                if fs::read_to_string(&active).is_ok_and(|s| s.trim() == name) {
+                    fs::remove_file(active)?;
                 }
             }
-            Profile::Delete { name } => fs::remove_dir_all(profile_path(&name)?)?,
             Profile::Fabric { name, action } => {
+                let name = active_profile(name)?;
                 let mut p = load(&name)?;
                 match action {
                     Toggle::Enable => enable_fabric(&c, &mut p)?,
                     Toggle::Disable => {
-                        if p.iris {
-                            bail!("disable Iris before Fabric")
+                        clear_removed_legacy_iris(&name, &mut p)?;
+                        if managed_projects(&name)?.iter().any(|p| p.category == "mod") {
+                            bail!("remove managed mods before disabling Fabric")
                         }
                         p.fabric = false;
                     }
                 }
                 save(&name, &p)?
             }
-            Profile::Iris { name, action } => {
-                let mut p = load(&name)?;
-                match action {
-                    Toggle::Enable => {
-                        if !installed(&p.version)? {
-                            bail!("profile version not installed")
-                        }
-                        if !p.fabric {
-                            enable_fabric(&c, &mut p)?
-                        }
-                        let (file, data) = iris(&c, &p)?;
-                        let path = profile_path(&name)?.join("game/mods").join(&file);
-                        atomic(&path, &data)?;
-                        p.managed_iris = Some(file);
-                        p.iris = true
-                    }
-                    Toggle::Disable => {
-                        if let Some(file) = p.managed_iris.take() {
-                            let _ =
-                                fs::remove_file(profile_path(&name)?.join("game/mods").join(file));
-                        }
-                        p.iris = false;
-                    }
-                }
-                save(&name, &p)?
-            }
         },
+        Top::Add { projects, optional } => {
+            let name = active_profile(None)?;
+            for project in projects {
+                add_project(&c, &name, &project, optional)?;
+            }
+        }
+        Top::Rm { projects } => {
+            let name = active_profile(None)?;
+            for project in projects {
+                remove_project(&name, &project)?;
+            }
+        }
         Top::Launch { name, username } => {
+            let name = active_profile(name)?;
             std::process::exit(do_launch(&name, username.as_deref())?)
         }
     }
@@ -1665,6 +2078,449 @@ mod tests {
         ]})).unwrap()
     }
 
+    fn dependency_fixture_version(id: &str, dependencies: Value) -> Value {
+        let bytes = id.as_bytes();
+        serde_json::json!({
+            "id": format!("{id}-v"), "project_id": id, "version_type": "release",
+            "game_versions": ["1.0"], "loaders": ["fabric"], "dependencies": dependencies,
+            "files": [{"primary": true, "filename": format!("{id}.jar"),
+                "url": format!("https://api.modrinth.com/{id}.jar"),
+                "size": bytes.len(), "hashes": {"sha1": sha(bytes)}}]
+        })
+    }
+
+    fn dependency_fixture(routes: Vec<(&str, Value)>) -> Fixture {
+        let mut entries = HashMap::new();
+        for (id, version) in routes {
+            entries.insert(
+                format!("/v2/project/{id}"),
+                serde_json::to_vec(&serde_json::json!({
+                    "id": id, "slug": id, "project_type": "mod"
+                }))
+                .unwrap(),
+            );
+            entries.insert(
+                format!("/v2/project/{id}/version"),
+                serde_json::to_vec(&vec![version.clone()]).unwrap(),
+            );
+            entries.insert(
+                format!("/v2/version/{id}-v"),
+                serde_json::to_vec(&version).unwrap(),
+            );
+            entries.insert(format!("/{id}.jar"), id.as_bytes().to_vec());
+        }
+        Fixture::new(entries)
+    }
+
+    fn dependency_profile(name: &str) {
+        save(
+            name,
+            &ProfileData {
+                version: "1.0".into(),
+                username: "Alex".into(),
+                fabric: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn modrinth_dependencies_are_recursive_reused_and_cycle_safe() {
+        let _home = Home::new();
+        dependency_profile("one");
+        let dep = |id: &str| serde_json::json!({"dependency_type":"required", "project_id":id, "version_id":format!("{id}-v")});
+        let server = dependency_fixture(vec![
+            (
+                "a",
+                dependency_fixture_version("a", serde_json::json!([dep("b"), dep("c")])),
+            ),
+            (
+                "b",
+                dependency_fixture_version("b", serde_json::json!([dep("c")])),
+            ),
+            (
+                "c",
+                dependency_fixture_version("c", serde_json::json!([dep("a")])),
+            ),
+            (
+                "d",
+                dependency_fixture_version("d", serde_json::json!([dep("c")])),
+            ),
+        ]);
+        let client = Client::test(server.base.clone());
+        add_project(&client, "one", "a", false).unwrap();
+        add_project(&client, "one", "d", false).unwrap();
+        let projects = managed_projects("one").unwrap();
+        assert_eq!(projects.len(), 4);
+        for id in ["a", "b", "c", "d"] {
+            assert_eq!(
+                fs::read(
+                    profile_path("one")
+                        .unwrap()
+                        .join(format!("game/mods/{id}.jar"))
+                )
+                .unwrap(),
+                id.as_bytes()
+            );
+            assert_eq!(
+                server.requests.lock().unwrap().get(&format!("/{id}.jar")),
+                Some(&1)
+            );
+        }
+    }
+
+    #[test]
+    fn modrinth_optional_dependencies_are_opt_in_and_recursive() {
+        let _home = Home::new();
+        dependency_profile("default");
+        dependency_profile("optional");
+        let server = dependency_fixture(vec![
+            (
+                "a",
+                dependency_fixture_version(
+                    "a",
+                    serde_json::json!([
+                        {"dependency_type":"required", "project_id":"b", "version_id":"b-v"},
+                        {"dependency_type":"optional", "project_id":"c", "version_id":"c-v"},
+                        {"dependency_type":"incompatible", "project_id":"absent"}
+                    ]),
+                ),
+            ),
+            (
+                "b",
+                dependency_fixture_version(
+                    "b",
+                    serde_json::json!([
+                        {"dependency_type":"optional", "project_id":"d", "version_id":"d-v"}
+                    ]),
+                ),
+            ),
+            (
+                "c",
+                dependency_fixture_version(
+                    "c",
+                    serde_json::json!([
+                        {"dependency_type":"required", "project_id":"e", "version_id":"e-v"},
+                        {"dependency_type":"optional", "version_id":"d-v"}
+                    ]),
+                ),
+            ),
+            (
+                "d",
+                dependency_fixture_version(
+                    "d",
+                    serde_json::json!([
+                        {"dependency_type":"optional", "project_id":"a", "version_id":"a-v"}
+                    ]),
+                ),
+            ),
+            ("e", dependency_fixture_version("e", serde_json::json!([]))),
+        ]);
+        let client = Client::test(server.base.clone());
+        add_project(&client, "default", "a", false).unwrap();
+        let mut ids: Vec<_> = managed_projects("default")
+            .unwrap()
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["a", "b"]);
+
+        add_project(&client, "optional", "a", true).unwrap();
+        let mut ids: Vec<_> = managed_projects("optional")
+            .unwrap()
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["a", "b", "c", "d", "e"]);
+        for id in ["a", "b", "c", "d", "e"] {
+            assert_eq!(
+                fs::read(
+                    profile_path("optional")
+                        .unwrap()
+                        .join(format!("game/mods/{id}.jar"))
+                )
+                .unwrap(),
+                id.as_bytes()
+            );
+            assert_eq!(
+                server.requests.lock().unwrap().get(&format!("/{id}.jar")),
+                Some(&1)
+            );
+        }
+    }
+
+    #[test]
+    fn modrinth_optional_dependency_conflicts_roll_back() {
+        let _home = Home::new();
+        dependency_profile("one");
+        let server = dependency_fixture(vec![
+            ("b", dependency_fixture_version("b", serde_json::json!([]))),
+            (
+                "a",
+                dependency_fixture_version(
+                    "a",
+                    serde_json::json!([
+                        {"dependency_type":"optional", "project_id":"b", "version_id":"b-v"},
+                        {"dependency_type":"optional", "project_id":"b", "version_id":"other-v"}
+                    ]),
+                ),
+            ),
+        ]);
+        let client = Client::test(server.base.clone());
+        add_project(&client, "one", "b", false).unwrap();
+        assert!(add_project(&client, "one", "a", true).is_err());
+        let projects = managed_projects("one").unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].id, "b");
+        let mods = profile_path("one").unwrap().join("game/mods");
+        assert_eq!(fs::read(mods.join("b.jar")).unwrap(), b"b");
+        assert!(!mods.join("a.jar").exists());
+    }
+
+    #[test]
+    fn modrinth_explicit_add_reuses_and_repairs_automatic_dependency() {
+        let _home = Home::new();
+        dependency_profile("one");
+        let server = dependency_fixture(vec![
+            (
+                "iris",
+                dependency_fixture_version(
+                    "iris",
+                    serde_json::json!([
+                        {"dependency_type":"required", "project_id":"sodium", "version_id":"sodium-v"}
+                    ]),
+                ),
+            ),
+            (
+                "sodium",
+                dependency_fixture_version("sodium", serde_json::json!([])),
+            ),
+        ]);
+        let client = Client::test(server.base.clone());
+        add_project(&client, "one", "iris", false).unwrap();
+        add_project(&client, "one", "sodium", false).unwrap();
+        assert_eq!(managed_projects("one").unwrap().len(), 2);
+        assert_eq!(server.requests.lock().unwrap().get("/sodium.jar"), Some(&1));
+
+        let store = root().unwrap().join("store/modrinth").join(sha(b"sodium"));
+        fs::write(&store, b"corrupt").unwrap();
+        add_project(&client, "one", "iris", false).unwrap();
+        assert_eq!(fs::read(&store).unwrap(), b"sodium");
+        fs::remove_file(&store).unwrap();
+        add_project(&client, "one", "sodium", false).unwrap();
+        assert_eq!(fs::read(&store).unwrap(), b"sodium");
+        assert_eq!(server.requests.lock().unwrap().get("/sodium.jar"), Some(&3));
+        assert_eq!(managed_projects("one").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn modrinth_dependency_failures_preserve_existing_files() {
+        let _home = Home::new();
+        dependency_profile("one");
+        let required = |id: &str, version: &str| serde_json::json!({"dependency_type":"required", "project_id":id, "version_id":version});
+        let mut incompatible = dependency_fixture_version("b", serde_json::json!([]));
+        incompatible["loaders"] = serde_json::json!(["forge"]);
+        let server = dependency_fixture(vec![
+            (
+                "a",
+                dependency_fixture_version("a", serde_json::json!([required("b", "b-v")])),
+            ),
+            ("b", incompatible),
+            (
+                "missing",
+                dependency_fixture_version(
+                    "missing",
+                    serde_json::json!([required("absent", "absent-v")]),
+                ),
+            ),
+            (
+                "conflict",
+                dependency_fixture_version(
+                    "conflict",
+                    serde_json::json!([required("c", "c-v"), required("c", "other-v")]),
+                ),
+            ),
+            ("c", dependency_fixture_version("c", serde_json::json!([]))),
+        ]);
+        let client = Client::test(server.base.clone());
+        let mods = profile_path("one").unwrap().join("game/mods");
+        fs::create_dir_all(&mods).unwrap();
+        fs::write(mods.join("unrelated.jar"), b"keep").unwrap();
+        for query in ["a", "missing", "conflict"] {
+            assert!(
+                add_project(&client, "one", query, false).is_err(),
+                "{query}"
+            );
+            assert!(managed_projects("one").unwrap().is_empty());
+            assert_eq!(fs::read(mods.join("unrelated.jar")).unwrap(), b"keep");
+            assert!(!mods.join(format!("{query}.jar")).exists());
+        }
+    }
+
+    #[test]
+    fn modrinth_existing_dependency_conflict_does_not_replace_it() {
+        let _home = Home::new();
+        dependency_profile("one");
+        let server = dependency_fixture(vec![
+            ("b", dependency_fixture_version("b", serde_json::json!([]))),
+            (
+                "a",
+                dependency_fixture_version(
+                    "a",
+                    serde_json::json!([
+                        {"dependency_type":"required", "project_id":"b", "version_id":"other-v"}
+                    ]),
+                ),
+            ),
+        ]);
+        let client = Client::test(server.base.clone());
+        add_project(&client, "one", "b", false).unwrap();
+        assert!(add_project(&client, "one", "a", false).is_err());
+        let projects = managed_projects("one").unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].id, "b");
+        assert_eq!(
+            fs::read(profile_path("one").unwrap().join("game/mods/b.jar")).unwrap(),
+            b"b"
+        );
+    }
+
+    #[test]
+    fn modrinth_projects_are_verified_shared_and_isolated() {
+        let _home = Home::new();
+        let jar = b"shared mod";
+        let metadata = serde_json::to_vec(
+            &serde_json::json!({"id":"abc123", "slug":"sodium", "project_type":"mod"}),
+        )
+        .unwrap();
+        let versions = serde_json::to_vec(&serde_json::json!([{
+            "version_type":"release", "game_versions":["1.0"], "loaders":["fabric"],
+            "files":[{"primary":true,"filename":"sodium.jar", "url":"https://api.modrinth.com/file.jar", "size":jar.len(), "hashes":{"sha1":sha(jar)}}]
+        }])).unwrap();
+        let server = Fixture::new(HashMap::from([
+            ("/v2/project/sodium".into(), metadata),
+            ("/v2/project/abc123/version".into(), versions),
+            ("/file.jar".into(), jar.to_vec()),
+        ]));
+        let client = Client::test(server.base.clone());
+        for name in ["one", "two"] {
+            save(
+                name,
+                &ProfileData {
+                    version: "1.0".into(),
+                    username: "Alex".into(),
+                    fabric: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            add_project(&client, name, "sodium", false).unwrap();
+        }
+        assert_eq!(server.requests.lock().unwrap().get("/file.jar"), Some(&1));
+        let one = profile_path("one").unwrap().join("game/mods/sodium.jar");
+        let two = profile_path("two").unwrap().join("game/mods/sodium.jar");
+        assert_eq!(fs::read(&one).unwrap(), jar);
+        add_project(&client, "one", "sodium", false).unwrap();
+        fs::remove_file(&one).unwrap();
+        fs::write(&one, b"user file").unwrap();
+        assert!(remove_project("one", "sodium").is_err());
+        assert_eq!(fs::read(&one).unwrap(), b"user file");
+        remove_project("two", "abc123").unwrap();
+        assert!(!two.exists());
+        assert!(
+            root()
+                .unwrap()
+                .join("store/modrinth")
+                .join(sha(jar))
+                .exists()
+        );
+    }
+
+    #[test]
+    fn modrinth_rejects_unverified_and_incompatible_content() {
+        let _home = Home::new();
+        save(
+            "one",
+            &ProfileData {
+                version: "1.0".into(),
+                username: "Alex".into(),
+                fabric: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let metadata = serde_json::to_vec(
+            &serde_json::json!({"id":"abc123", "slug":"example", "project_type":"mod"}),
+        )
+        .unwrap();
+        let versions = serde_json::to_vec(&serde_json::json!([{
+            "version_type":"release", "game_versions":["1.0"], "loaders":["fabric"],
+            "files":[{"filename":"example.jar", "url":"https://api.modrinth.com/file.jar", "hashes":{"sha1":sha(b"different")}}]
+        }])).unwrap();
+        let server = Fixture::new(HashMap::from([
+            ("/v2/project/example".into(), metadata),
+            ("/v2/project/abc123/version".into(), versions),
+            ("/file.jar".into(), b"actual".to_vec()),
+        ]));
+        assert!(add_project(&Client::test(server.base.clone()), "one", "example", false).is_err());
+        assert!(managed_projects("one").unwrap().is_empty());
+        assert!(
+            !profile_path("one")
+                .unwrap()
+                .join("game/mods/example.jar")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn legacy_iris_blocks_transitions_until_manually_removed() {
+        let _home = Home::new();
+        let mut profile: ProfileData = serde_json::from_value(serde_json::json!({
+            "version": "1.0", "username": "Alex", "fabric": true,
+            "iris": true, "managed_iris": "iris-old.jar"
+        }))
+        .unwrap();
+        save("old", &profile).unwrap();
+        let mods = profile_path("old").unwrap().join("game/mods");
+        fs::create_dir_all(&mods).unwrap();
+        fs::write(mods.join("iris-old.jar"), b"legacy iris").unwrap();
+        fs::write(mods.join("other.jar"), b"unrelated").unwrap();
+        assert!(clear_removed_legacy_iris("old", &mut profile).is_err());
+        assert!(profile.iris);
+        fs::remove_file(mods.join("iris-old.jar")).unwrap();
+        clear_removed_legacy_iris("old", &mut profile).unwrap();
+        profile.fabric = false;
+        profile.version = "1.1".into();
+        save("old", &profile).unwrap();
+        let saved = load("old").unwrap();
+        assert!(!saved.iris && saved.managed_iris.is_none());
+        assert!(!saved.fabric);
+        assert_eq!(saved.version, "1.1");
+        assert_eq!(fs::read(mods.join("other.jar")).unwrap(), b"unrelated");
+    }
+
+    #[test]
+    fn active_profile_must_exist() {
+        let _home = Home::new();
+        assert!(active_profile(None).is_err());
+        save(
+            "one",
+            &ProfileData {
+                version: "1.0".into(),
+                username: "Alex".into(),
+                fabric: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        atomic(&root().unwrap().join("active-profile"), b"one").unwrap();
+        assert_eq!(active_profile(None).unwrap(), "one");
+        assert!(active_profile(Some("missing".into())).is_err());
+    }
+
     #[test]
     fn manifest_refresh_falls_back_to_valid_cache() {
         let _home = Home::new();
@@ -1711,8 +2567,7 @@ mod tests {
             version: "1.0".into(),
             username: "Alex".into(),
             fabric: false,
-            iris: false,
-            managed_iris: None,
+            ..Default::default()
         };
         enable_fabric(&Client::test(server.base.clone()), &mut p).unwrap();
         assert!(p.fabric);
@@ -1734,6 +2589,60 @@ mod tests {
         );
         assert!(url.ends_with("/tiny-remapper-0.10.3.jar"));
         assert!(fabric_coordinate("../../oops:bad:1").is_err());
+    }
+
+    #[test]
+    fn component_metadata_shows_activity_while_server_withholds_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = Client::test(format!("http://{}", listener.local_addr().unwrap()));
+        let (requested, requests) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            for body in [
+                br#"[{"loader":{"stable":true,"version":"0.16.0"}}]"#.as_slice(),
+                br#"{"libraries":[]}"#.as_slice(),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0; 8192];
+                let n = stream.read(&mut request).unwrap();
+                requested
+                    .send(String::from_utf8_lossy(&request[..n]).into_owned())
+                    .unwrap();
+                resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                stream.write_all(body).unwrap();
+            }
+        });
+        let mut progress =
+            InstallProgress::with_title("Installing Fabric for Minecraft", "1.0").unwrap();
+        let observer = progress.observer();
+        let fabric_client = client.clone();
+        let fabric = thread::spawn(move || fabric_loader(&fabric_client, "1.0", &mut progress));
+        for (path, activity) in [
+            ("/v2/versions/loader/1.0 ", "Fetching Fabric loaders"),
+            (
+                "/v2/versions/loader/1.0/0.16.0/profile/json ",
+                "Fetching Fabric profile",
+            ),
+        ] {
+            assert!(
+                requests
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .contains(path)
+            );
+            let panel = observer.render_after(Duration::from_secs(3));
+            assert!(panel.contains(activity), "{panel}");
+            assert!(panel.contains("Elapsed: 3s"), "{panel}");
+            release.send(()).unwrap();
+        }
+        fabric.join().unwrap().unwrap();
+        server.join().unwrap();
     }
 
     #[test]
@@ -1946,8 +2855,7 @@ mod tests {
                     version: "1.0".into(),
                     username: username.into(),
                     fabric: false,
-                    iris: false,
-                    managed_iris: None,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -2186,8 +3094,7 @@ mod tests {
             version: "1.20.1".into(),
             username: "Alex".into(),
             fabric: true,
-            iris: false,
-            managed_iris: None,
+            ..Default::default()
         };
         assert_eq!(
             serde_json::from_str::<ProfileData>(&serde_json::to_string(&p).unwrap())

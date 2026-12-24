@@ -14,6 +14,7 @@
 ## Implementation and verification
 
 - Keep downloads hash/size checked where metadata supplies them; write verified results atomically.
+- Use the progress widget for every download path, showing activity while waiting for network responses as well as during transfers.
 - Use the project test-only HTTP fixture seam for network behavior; never make tests depend on live Mojang, Fabric, Modrinth, or Java installations.
 - After the final edit, run `cargo fmt --check`, `cargo check`, and the narrow relevant tests (`cargo test` for current unit/fixture tests).
 - Update `docs/ARCHITECTURE.md` when storage layout, module responsibilities, external APIs, or profile/launch flows change.

@@ -16,7 +16,9 @@ pub(crate) struct InstallProgress {
 #[derive(Debug)]
 struct State {
     id: String,
+    title: String,
     activity: String,
+    resolving_since: Option<Instant>,
     server: String,
     current: String,
     last: String,
@@ -41,7 +43,9 @@ impl State {
     fn new(id: &str) -> Self {
         Self {
             id: clean(id),
+            title: "Installing Minecraft".into(),
             activity: "Resolving manifest".into(),
+            resolving_since: Some(Instant::now()),
             server: "--".into(),
             current: "--".into(),
             last: "--".into(),
@@ -115,7 +119,8 @@ impl State {
             let padding = inner.saturating_sub(console::measure_text_width(&text));
             let _ = writeln!(out, "| {text}{} |", " ".repeat(padding));
         };
-        row(format!("Installing Minecraft {}", self.id));
+        row(format!("{} {}", self.title, self.id));
+        let activity = &self.activity;
         if width >= 70 {
             row(format!(
                 "{:<24} {:<13} {}",
@@ -123,14 +128,20 @@ impl State {
             ));
             let server = console::pad_str(&self.server, 24, console::Alignment::Left, Some("..."));
             let connections = format!("{}/{}", self.connections, self.max_connections);
-            row(format!("{server} {connections:<13} {}", self.activity));
+            row(format!("{server} {connections:<13} {activity}"));
         } else {
             row(format!("Server: {}", self.server));
             row(format!(
                 "Connections: {}/{}",
                 self.connections, self.max_connections
             ));
-            row(format!("State: {}", self.activity));
+            row(format!("State: {activity}"));
+        }
+        if let Some(start) = self.resolving_since {
+            row(format!(
+                "Elapsed: {}s",
+                now.saturating_duration_since(start).as_secs()
+            ));
         }
         row(format!("File: {}", self.current));
         row(format!("Last: {}", self.last));
@@ -211,6 +222,11 @@ pub(crate) struct ProgressSnapshot {
 }
 #[cfg(test)]
 impl ProgressObserver {
+    pub(crate) fn render_after(&self, elapsed: Duration) -> String {
+        let state = self.0.lock().unwrap();
+        let now = state.resolving_since.unwrap_or_else(Instant::now) + elapsed;
+        state.render(80, now)
+    }
     pub(crate) fn snapshot(&self) -> ProgressSnapshot {
         let state = self.0.lock().unwrap();
         ProgressSnapshot {
@@ -230,7 +246,12 @@ impl InstallProgress {
         ProgressObserver(Arc::clone(&self.state))
     }
     pub(crate) fn new(id: &str) -> Result<Self> {
-        let state = Arc::new(Mutex::new(State::new(id)));
+        Self::with_title("Installing Minecraft", id)
+    }
+    pub(crate) fn with_title(title: &str, id: &str) -> Result<Self> {
+        let mut initial = State::new(id);
+        initial.title = clean(title);
+        let state = Arc::new(Mutex::new(initial));
         let shared = Arc::clone(&state);
         let terminal = terminal_enabled(
             std::io::stderr().is_terminal(),
@@ -256,14 +277,37 @@ impl InstallProgress {
         Ok(Self { bar, state })
     }
     pub(crate) fn resolving(&mut self, activity: &str, url: Option<&str>) {
-        let mut state = self.state.lock().unwrap();
-        state.stop_transfer(Instant::now());
-        state.activity = format!("Resolving: {}", clean(activity));
-        state.server = host(url);
+        {
+            let mut state = self.state.lock().unwrap();
+            let now = Instant::now();
+            state.stop_transfer(now);
+            state.resolving_since = Some(now);
+            state.activity = format!("Resolving: {}", clean(activity));
+            state.server = host(url);
+        }
+        self.bar.tick();
+    }
+    pub(crate) fn checking_installation(&mut self) {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.activity = "Checking installed Minecraft files".into();
+            state.resolving_since = Some(Instant::now());
+        }
+        self.bar.tick();
+    }
+    pub(crate) fn finish_check(&mut self) {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.resolving_since = None;
+            state.success = true;
+            state.activity = "Minecraft files verified".into();
+        }
+        self.bar.finish();
     }
     pub(crate) fn plan(&mut self, sizes: impl IntoIterator<Item = Option<u64>>) {
         let mut state = self.state.lock().unwrap();
         state.planned = true;
+        state.resolving_since = None;
         for size in sizes {
             state.files += 1;
             if let Some(size) = size {
@@ -317,6 +361,9 @@ pub(crate) struct DownloadProgress {
     connected: bool,
 }
 impl DownloadProgress {
+    pub(crate) fn connecting(&mut self) {
+        self.state.lock().unwrap().activity = "Connecting / waiting for response".into();
+    }
     pub(crate) fn response_size(&mut self, size: Option<u64>) {
         let mut state = self.state.lock().unwrap();
         if self.size.is_none() {
@@ -479,6 +526,30 @@ mod tests {
                     .all(|line| console::measure_text_width(line) <= width)
             );
         }
+    }
+    #[test]
+    fn component_displays_waiting_before_response() {
+        let mut progress =
+            InstallProgress::with_title("Installing Fabric for Minecraft", "1.0").unwrap();
+        progress.resolving(
+            "Fetching Fabric loaders",
+            Some("https://meta.fabricmc.net/loader"),
+        );
+        {
+            let state = progress.state.lock().unwrap();
+            let panel = state.render(80, Instant::now());
+            assert!(panel.contains("Installing Fabric for Minecraft 1.0"));
+            assert!(panel.contains("Resolving: Fetching Fabric loaders"));
+            assert!(panel.contains("meta.fabricmc.net"));
+        }
+        progress.plan([None]);
+        let mut transfer =
+            progress.begin("loader.jar", "https://maven.fabricmc.net/loader.jar", None);
+        transfer.connecting();
+        let panel = progress.state.lock().unwrap().render(80, Instant::now());
+        assert!(panel.contains("Connecting / waiting for response"));
+        assert!(panel.contains("loader.jar"));
+        assert!(panel.contains("maven.fabricmc.net"));
     }
     #[test]
     fn rate_uses_only_transferred_bytes_and_transfer_time() {

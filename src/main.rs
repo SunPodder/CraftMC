@@ -89,16 +89,14 @@ enum Top {
         #[command(subcommand)]
         command: Profile,
     },
-    #[command(
-        about = "Launch a profile; remember an optional username or generate one on first launch"
-    )]
+    #[command(about = "Launch a profile using its offline username")]
     Launch {
         #[arg(value_name = "PROFILE", help = "Name of an existing profile")]
         name: String,
         #[arg(
             long,
             value_name = "USERNAME",
-            help = "Use and remember this offline username"
+            help = "Override the profile offline username for this launch"
         )]
         username: Option<String>,
     },
@@ -170,8 +168,6 @@ struct ProfileData {
     iris: bool,
     #[serde(default)]
     managed_iris: Option<String>,
-    #[serde(default)]
-    last_launch_username: Option<String>,
 }
 #[derive(Deserialize, Serialize, Clone)]
 struct Ver {
@@ -792,34 +788,15 @@ fn extract_natives(bytes: &[u8], dest: &Path, excludes: &[String]) -> Result<()>
     }
     Ok(())
 }
-fn random_username() -> Result<String> {
-    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
-    let mut random = [0u8; 8];
-    getrandom::getrandom(&mut random)
-        .map_err(|error| anyhow!("could not generate an offline username: {error}"))?;
-    let suffix = random
-        .iter()
-        .map(|byte| ALPHABET[*byte as usize % ALPHABET.len()] as char)
-        .collect::<String>();
-    Ok(format!("Player{suffix}"))
-}
-
 fn resolve_launch_username(profile: &ProfileData, requested: Option<&str>) -> Result<String> {
-    let username = match requested {
-        Some(name) => name.to_owned(),
-        None => match &profile.last_launch_username {
-            Some(name) => name.clone(),
-            None => random_username()?,
-        },
-    };
-    validate_name(&username).context("invalid offline username")?;
-    Ok(username)
+    let username = requested.unwrap_or(&profile.username);
+    validate_name(username).context("invalid offline username")?;
+    Ok(username.to_owned())
 }
 
 fn do_launch(name: &str, requested_username: Option<&str>) -> Result<i32> {
     let mut p = load(name)?;
     p.username = resolve_launch_username(&p, requested_username)?;
-    p.last_launch_username = Some(p.username.clone());
     if !installed(&p.version)? {
         bail!("profile Minecraft version is not fully installed")
     }
@@ -862,6 +839,12 @@ fn do_launch(name: &str, requested_username: Option<&str>) -> Result<i32> {
     let pd = profile_path(name)?;
     let game = pd.join("game");
     let assets = store.join("assets");
+    let asset_index = base_meta
+        .pointer("/assetIndex/id")
+        .and_then(Value::as_str)
+        .or_else(|| base_meta.get("assets").and_then(Value::as_str))
+        .unwrap_or("legacy");
+    let game_assets = prepare_legacy_assets(&base_meta, &assets, &game, asset_index)?;
     let natives = pd.join("natives");
     if natives.exists() {
         fs::remove_dir_all(&natives)?;
@@ -951,22 +934,34 @@ fn do_launch(name: &str, requested_username: Option<&str>) -> Result<i32> {
     if let Some(jvm) = meta.pointer("/arguments/jvm").and_then(Value::as_array) {
         for a in jvm {
             if let Some(s) = a.as_str() {
-                args.push(substitute(s, &p, &game, &assets, &natives));
+                args.push(substitute(
+                    s,
+                    &p,
+                    &game,
+                    &assets,
+                    &natives,
+                    asset_index,
+                    &game_assets,
+                ));
             }
         }
     } else {
-        args.extend([
-            "-Djava.library.path=${natives_directory}".into(),
-            "-cp".into(),
-            "${classpath}".into(),
-        ]);
+        args.push(substitute(
+            "-Djava.library.path=${natives_directory}",
+            &p,
+            &game,
+            &assets,
+            &natives,
+            asset_index,
+            &game_assets,
+        ));
     }
     args.push(main.into());
     if let Some(m) = meta.get("minecraftArguments").and_then(Value::as_str) {
         args.extend(
             legacy_args(m)
                 .iter()
-                .map(|x| substitute(x, &p, &game, &assets, &natives)),
+                .map(|x| substitute(x, &p, &game, &assets, &natives, asset_index, &game_assets)),
         );
     } else {
         for a in meta
@@ -976,20 +971,30 @@ fn do_launch(name: &str, requested_username: Option<&str>) -> Result<i32> {
             .flatten()
         {
             if let Some(s) = a.as_str() {
-                args.push(substitute(s, &p, &game, &assets, &natives));
-            } else if a["rules"].is_null()
-                || a["rules"]
-                    .as_array()
-                    .is_some_and(|r| r.iter().any(|x| x["action"] == "allow"))
-            {
+                args.push(substitute(
+                    s,
+                    &p,
+                    &game,
+                    &assets,
+                    &natives,
+                    asset_index,
+                    &game_assets,
+                ));
+            } else if game_argument_allowed(a) {
                 if let Some(v) = a["value"].as_str() {
-                    args.push(substitute(v, &p, &game, &assets, &natives))
+                    args.push(substitute(
+                        v,
+                        &p,
+                        &game,
+                        &assets,
+                        &natives,
+                        asset_index,
+                        &game_assets,
+                    ))
                 } else if let Some(v) = a["value"].as_array() {
-                    args.extend(
-                        v.iter()
-                            .filter_map(Value::as_str)
-                            .map(|s| substitute(s, &p, &game, &assets, &natives)),
-                    )
+                    args.extend(v.iter().filter_map(Value::as_str).map(|s| {
+                        substitute(s, &p, &game, &assets, &natives, asset_index, &game_assets)
+                    }))
                 }
             }
         }
@@ -997,11 +1002,47 @@ fn do_launch(name: &str, requested_username: Option<&str>) -> Result<i32> {
     for arg in &mut args {
         *arg = arg.replace("${classpath}", &classpath);
     }
-    save(name, &p)?;
     let mut cmd = Command::new("java");
     cmd.args(args).current_dir(&game);
     let status = cmd.status().context("failed to start Java")?;
     Ok(status.code().unwrap_or(1))
+}
+// This launcher enables no optional Minecraft features (demo, custom resolution,
+// or quick play). Rules are evaluated in order; the last matching rule wins.
+fn game_argument_allowed(argument: &Value) -> bool {
+    let Some(rules) = argument.get("rules") else {
+        return true;
+    };
+    let Some(rules) = rules.as_array() else {
+        return false;
+    };
+    let mut allowed = false;
+    for rule in rules {
+        let os_matches = rule.get("os").is_none_or(|os| {
+            os.as_object().is_some_and(|conditions| {
+                conditions.iter().all(|(key, value)| match key.as_str() {
+                    "name" => value.as_str() == Some(os_name()),
+                    "arch" => value.as_str() == Some(std::env::consts::ARCH),
+                    _ => false,
+                })
+            })
+        });
+        let features_match = rule.get("features").is_none_or(|features| {
+            features.as_object().is_some_and(|features| {
+                features
+                    .values()
+                    .all(|value| value.as_bool() == Some(false))
+            })
+        });
+        if os_matches && features_match {
+            match rule["action"].as_str() {
+                Some("allow") => allowed = true,
+                Some("disallow") => allowed = false,
+                _ => {}
+            }
+        }
+    }
+    allowed
 }
 fn legacy_args(s: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -1042,12 +1083,72 @@ fn legacy_args(s: &str) -> Vec<String> {
     }
     out
 }
-fn substitute(s: &str, p: &ProfileData, g: &Path, a: &Path, n: &Path) -> String {
+fn prepare_legacy_assets(
+    meta: &Value,
+    assets: &Path,
+    game: &Path,
+    index_id: &str,
+) -> Result<PathBuf> {
+    let Some(id) = meta.pointer("/assetIndex/id").and_then(Value::as_str) else {
+        return Ok(assets.to_path_buf());
+    };
+    let index: Value = serde_json::from_slice(&fs::read(
+        assets.join("indexes").join(format!("{id}.json")),
+    )?)?;
+    let virtual_assets = index["virtual"].as_bool() == Some(true);
+    let map_resources = index["map_to_resources"].as_bool() == Some(true);
+    let virtual_dir = assets.join("virtual").join(index_id);
+    let resources_dir = game.join("resources");
+    if virtual_assets || map_resources {
+        for (name, object) in index["objects"].as_object().into_iter().flatten() {
+            let relative = Path::new(name);
+            if !relative
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+            {
+                bail!("invalid asset path: {name}");
+            }
+            let hash = object["hash"].as_str().context("asset hash missing")?;
+            let source = assets
+                .join("objects")
+                .join(&hash[..hash.len().min(2)])
+                .join(hash);
+            for destination in [
+                virtual_assets.then_some(&virtual_dir),
+                map_resources.then_some(&resources_dir),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let target = destination.join(relative);
+                if !verified(&target, Some(hash), object["size"].as_u64()) {
+                    atomic(&target, &fs::read(&source)?)?;
+                }
+            }
+        }
+    }
+    Ok(if virtual_assets {
+        virtual_dir
+    } else {
+        assets.to_path_buf()
+    })
+}
+
+fn substitute(
+    s: &str,
+    p: &ProfileData,
+    g: &Path,
+    a: &Path,
+    n: &Path,
+    asset_index: &str,
+    game_assets: &Path,
+) -> String {
     s.replace("${auth_player_name}", &p.username)
         .replace("${version_name}", &p.version)
         .replace("${game_directory}", &g.to_string_lossy())
         .replace("${assets_root}", &a.to_string_lossy())
-        .replace("${assets_index_name}", "legacy")
+        .replace("${assets_index_name}", asset_index)
+        .replace("${game_assets}", &game_assets.to_string_lossy())
         .replace("${user_type}", "legacy")
         .replace("${auth_uuid}", "00000000000000000000000000000000")
         .replace("${auth_access_token}", "0")
@@ -1055,7 +1156,6 @@ fn substitute(s: &str, p: &ProfileData, g: &Path, a: &Path, n: &Path) -> String 
         .replace("${user_properties}", "{}")
         .replace("${version_type}", "release")
         .replace("${natives_directory}", &n.to_string_lossy())
-        .replace("${classpath}", "")
 }
 fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -1160,7 +1260,6 @@ fn main() -> Result<()> {
                         fabric: false,
                         iris: false,
                         managed_iris: None,
-                        last_launch_username: None,
                     },
                 )?;
                 println!("Created {name}")
@@ -1614,7 +1713,6 @@ mod tests {
             fabric: false,
             iris: false,
             managed_iris: None,
-            last_launch_username: None,
         };
         enable_fabric(&Client::test(server.base.clone()), &mut p).unwrap();
         assert!(p.fabric);
@@ -1827,7 +1925,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let _home = Home::new();
         let jar = b"jar";
-        let metadata = serde_json::json!({"id":"1.0","mainClass":"fixture.Main","downloads":{"client":{"sha1":sha(jar),"size":jar.len()}},"libraries":[],"minecraftArguments":"--username ${auth_player_name} --gameDir ${game_directory}"});
+        let metadata = serde_json::json!({"id":"1.0","mainClass":"fixture.Main","downloads":{"client":{"sha1":sha(jar),"size":jar.len()}},"libraries":[],"minecraftArguments":"--username ${auth_player_name} --gameDir ${game_directory} --assetsDir ${game_assets} --assetIndex ${assets_index_name}"});
         let store = root().unwrap().join("store/versions/1.0");
         fs::create_dir_all(&store).unwrap();
         fs::write(
@@ -1850,7 +1948,6 @@ mod tests {
                     fabric: false,
                     iris: false,
                     managed_iris: None,
-                    last_launch_username: None,
                 },
             )
             .unwrap();
@@ -1881,28 +1978,199 @@ mod tests {
         fs::set_permissions(&java, fs::Permissions::from_mode(0o755)).unwrap();
         let previous_path = std::env::var_os("PATH");
         unsafe { std::env::set_var("PATH", &bindir) };
+        let profile_file = profile_path("A").unwrap().join("profile.json");
+        let mut legacy: Value = serde_json::from_slice(&fs::read(&profile_file).unwrap()).unwrap();
+        legacy["last_launch_username"] = "Previous".into();
+        let original = serde_json::to_vec(&legacy).unwrap();
+        fs::write(&profile_file, &original).unwrap();
+
         assert_eq!(do_launch("A", None).unwrap(), 0);
-        let generated = load("A").unwrap().last_launch_username.unwrap();
-        assert!(generated.starts_with("Player"));
-        assert_eq!(do_launch("A", None).unwrap(), 0);
-        assert_eq!(
-            load("A").unwrap().last_launch_username.as_deref(),
-            Some(generated.as_str())
+        let legacy_args = fs::read_to_string(&capture).unwrap();
+        assert!(legacy_args.contains("--assetIndex\nlegacy"));
+        assert!(legacy_args.contains(&format!(
+            "--assetsDir\n{}",
+            root().unwrap().join("store/assets").display()
+        )));
+        assert!(
+            fs::read_to_string(&capture)
+                .unwrap()
+                .contains("--username\nAlex")
         );
-        assert_eq!(do_launch("B", Some("Blair")).unwrap(), 0);
+        assert_eq!(do_launch("A", Some("Override")).unwrap(), 0);
+        assert!(
+            fs::read_to_string(&capture)
+                .unwrap()
+                .contains("--username\nOverride")
+        );
+        assert_eq!(do_launch("A", None).unwrap(), 0);
+        assert!(
+            fs::read_to_string(&capture)
+                .unwrap()
+                .contains("--username\nAlex")
+        );
+        assert_eq!(fs::read(&profile_file).unwrap(), original);
+        assert!(do_launch("A", Some("bad name")).is_err());
+        assert_eq!(fs::read(&profile_file).unwrap(), original);
         assert_eq!(do_launch("B", None).unwrap(), 0);
+        let args = fs::read_to_string(&capture).unwrap();
+        assert!(args.contains("--username\nBlair"));
+        assert!(args.contains(profile_path("B").unwrap().join("game").to_str().unwrap()));
+
+        // Modern version metadata supplies its own -cp, which must not override
+        // the launcher classpath with an empty value, with or without Fabric.
+        let library = root().unwrap().join("store/libraries/fixture/base.jar");
+        fs::create_dir_all(library.parent().unwrap()).unwrap();
+        fs::write(&library, b"base").unwrap();
+        let mut modern = metadata.clone();
+        modern.as_object_mut().unwrap().remove("minecraftArguments");
+        modern["libraries"] =
+            serde_json::json!([{"downloads":{"artifact":{"path":"fixture/base.jar"}}}]);
+        let assets_dir = root().unwrap().join("store/assets");
+        let index = serde_json::to_vec(&serde_json::json!({"objects": {}})).unwrap();
+        fs::create_dir_all(assets_dir.join("indexes")).unwrap();
+        fs::write(assets_dir.join("indexes/fixture-index.json"), &index).unwrap();
+        modern["assetIndex"] =
+            serde_json::json!({"id":"fixture-index", "sha1":sha(&index), "size":index.len()});
+        modern["assets"] = "different-name".into();
+        modern["arguments"] = serde_json::json!({"jvm":["-cp", "${classpath}"], "game":[
+            "--assetIndex", "${assets_index_name}", "--assetsDir", "${assets_root}",
+            "--username", "${auth_player_name}",
+            {"rules":[{"action":"allow","features":{"has_quick_plays_support":true}}],"value":["--quickPlayPath","${quickPlayPath}"]},
+            {"rules":[{"action":"allow","features":{"is_quick_play_singleplayer":true}}],"value":["--quickPlaySingleplayer","${quickPlaySingleplayer}"]},
+            {"rules":[{"action":"allow","features":{"is_quick_play_multiplayer":true}}],"value":["--quickPlayMultiplayer","${quickPlayMultiplayer}"]},
+            {"rules":[{"action":"allow","features":{"is_quick_play_realms":true}}],"value":["--quickPlayRealms","${quickPlayRealms}"]},
+            {"rules":[{"action":"allow","features":{"is_demo_user":true}}],"value":"--demo"},
+            {"rules":[{"action":"allow","features":{"has_custom_resolution":true}}],"value":["--width","${resolution_width}"]},
+            {"rules":[{"action":"allow","features":{"is_demo_user":false}}],"value":"--not-demo"},
+            {"rules":[{"action":"allow"},{"action":"disallow","os":{"name":os_name()}}],"value":"--excluded"},
+            {"rules":[{"action":"disallow"},{"action":"allow","os":{"name":os_name()}}],"value":["--included","yes"]}
+        ]});
+        fs::write(store.join("1.0.json"), serde_json::to_vec(&modern).unwrap()).unwrap();
+        let fabric_library_path = root()
+            .unwrap()
+            .join("store/libraries/net/fabricmc/loader/1/loader-1.jar");
+        fs::create_dir_all(fabric_library_path.parent().unwrap()).unwrap();
+        fs::write(&fabric_library_path, b"loader").unwrap();
+        let fabric_path = root().unwrap().join("store/fabric/1.0.json");
+        fs::create_dir_all(fabric_path.parent().unwrap()).unwrap();
+        fs::write(
+            &fabric_path,
+            serde_json::to_vec(&serde_json::json!({
+                "mainClass":"fixture.FabricMain",
+                "libraries":[{"name":"net.fabricmc:loader:1"}],
+                "arguments":{"game":[
+                    {"rules":[{"action":"allow","features":{"is_quick_play_multiplayer":true}}],"value":["--quickPlayMultiplayer","${quickPlayMultiplayer}"]},
+                    "--fabric-fixture"
+                ]}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        for fabric in [false, true] {
+            let mut profile = load("A").unwrap();
+            profile.fabric = fabric;
+            save("A", &profile).unwrap();
+            assert_eq!(do_launch("A", None).unwrap(), 0);
+            let captured = fs::read_to_string(&capture).unwrap();
+            let args: Vec<_> = captured.lines().collect();
+            let main = if fabric {
+                "fixture.FabricMain"
+            } else {
+                "fixture.Main"
+            };
+            let main_index = args.iter().position(|arg| *arg == main).unwrap();
+            let cp_index = args[..main_index]
+                .iter()
+                .rposition(|arg| *arg == "-cp")
+                .unwrap();
+            let paths: Vec<_> = std::env::split_paths(args[cp_index + 1]).collect();
+            assert!(paths.contains(&store.join("1.0.jar")));
+            assert!(paths.contains(&library));
+            assert_eq!(paths.contains(&fabric_library_path), fabric);
+            let game_args = &args[main_index + 1..];
+            assert!(
+                game_args
+                    .windows(2)
+                    .any(|pair| pair == ["--assetIndex", "fixture-index"])
+            );
+            assert!(
+                game_args
+                    .windows(2)
+                    .any(|pair| pair == ["--assetsDir", assets_dir.to_str().unwrap()])
+            );
+            assert!(
+                game_args
+                    .windows(2)
+                    .any(|pair| pair == ["--username", "Alex"])
+            );
+            assert_eq!(game_args.contains(&"--fabric-fixture"), fabric);
+            assert!(game_args.contains(&"--not-demo"));
+            assert!(
+                game_args
+                    .windows(2)
+                    .any(|pair| pair == ["--included", "yes"])
+            );
+            for excluded in [
+                "--quickPlayPath",
+                "--quickPlaySingleplayer",
+                "--quickPlayMultiplayer",
+                "--quickPlayRealms",
+                "--demo",
+                "--width",
+                "--excluded",
+            ] {
+                assert!(
+                    !game_args.contains(&excluded),
+                    "unexpected game argument: {excluded}"
+                );
+            }
+            assert!(!game_args.iter().any(|arg| arg.contains("${")));
+        }
         if let Some(path) = previous_path {
             unsafe { std::env::set_var("PATH", path) };
         } else {
             unsafe { std::env::remove_var("PATH") };
         }
-        let args = fs::read_to_string(capture).unwrap();
-        assert!(args.contains("--username\nBlair"));
+    }
+
+    #[test]
+    fn legacy_assets_are_rebuilt_from_shared_objects_per_profile() {
+        let home = Home::new();
+        let assets = home.dir.join("assets");
+        let game = home.dir.join("profile/game");
+        let contents = b"legacy sound";
+        let hash = sha(contents);
+        let object = assets.join("objects").join(&hash[..2]).join(&hash);
+        fs::create_dir_all(object.parent().unwrap()).unwrap();
+        fs::write(&object, contents).unwrap();
+        fs::create_dir_all(assets.join("indexes")).unwrap();
+        fs::write(
+            assets.join("indexes/old.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "virtual": true, "map_to_resources": true,
+                "objects": {"sound/test.ogg": {"hash": hash, "size": contents.len()}}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let meta = serde_json::json!({"assetIndex": {"id": "old"}});
+        let virtual_dir = prepare_legacy_assets(&meta, &assets, &game, "old").unwrap();
+        assert_eq!(virtual_dir, assets.join("virtual/old"));
         assert_eq!(
-            load("B").unwrap().last_launch_username.as_deref(),
-            Some("Blair")
+            fs::read(virtual_dir.join("sound/test.ogg")).unwrap(),
+            contents
         );
-        assert!(args.contains(profile_path("B").unwrap().join("game").to_str().unwrap()));
+        let mapped = game.join("resources/sound/test.ogg");
+        assert_eq!(fs::read(&mapped).unwrap(), contents);
+        fs::write(&mapped, b"corrupt").unwrap();
+        prepare_legacy_assets(&meta, &assets, &game, "old").unwrap();
+        assert_eq!(fs::read(mapped).unwrap(), contents);
+        let other = home.dir.join("other/game");
+        prepare_legacy_assets(&meta, &assets, &other, "old").unwrap();
+        assert_eq!(
+            fs::read(other.join("resources/sound/test.ogg")).unwrap(),
+            contents
+        );
     }
 
     #[test]
@@ -1920,7 +2188,6 @@ mod tests {
             fabric: true,
             iris: false,
             managed_iris: None,
-            last_launch_username: None,
         };
         assert_eq!(
             serde_json::from_str::<ProfileData>(&serde_json::to_string(&p).unwrap())

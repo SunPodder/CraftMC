@@ -634,7 +634,6 @@ dependencies = [
  "clap",
  "console",
  "dirs",
- "getrandom 0.2.17",
  "hex",
  "indicatif",
  "reqwest",

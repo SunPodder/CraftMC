@@ -33,6 +33,7 @@ struct State {
     processed: u64,
     network: u64,
     connections: usize,
+    transfers: usize,
     max_connections: usize,
     transfer_started: Option<Instant>,
     transfer_elapsed: Duration,
@@ -60,6 +61,7 @@ impl State {
             processed: 0,
             network: 0,
             connections: 0,
+            transfers: 0,
             max_connections: 1,
             transfer_started: None,
             transfer_elapsed: Duration::ZERO,
@@ -70,7 +72,6 @@ impl State {
         if let Some(start) = self.transfer_started.take() {
             self.transfer_elapsed += now.saturating_duration_since(start);
         }
-        self.connections = 0;
     }
     fn rate(&self, now: Instant) -> f64 {
         let elapsed = self.transfer_elapsed
@@ -112,7 +113,7 @@ impl State {
         let _ = writeln!(out, "{edge}");
         let mut row = |text: String| {
             let text = if console::measure_text_width(&text) > inner {
-                console::truncate_str(&text, inner, "...")
+                console::truncate_str(&text, inner, &"..."[..inner.min(3)])
             } else {
                 std::borrow::Cow::Borrowed(text.as_str())
             };
@@ -296,13 +297,18 @@ impl InstallProgress {
         self.bar.tick();
     }
     pub(crate) fn finish_check(&mut self) {
+        self.finish_with_message("Minecraft files verified");
+    }
+    pub(crate) fn finish_with_message(&mut self, message: &str) {
         {
             let mut state = self.state.lock().unwrap();
+            state.stop_transfer(Instant::now());
             state.resolving_since = None;
             state.success = true;
-            state.activity = "Minecraft files verified".into();
+            state.activity = clean(message);
         }
         self.bar.finish();
+        self.bar.disable_steady_tick();
     }
     pub(crate) fn plan(&mut self, sizes: impl IntoIterator<Item = Option<u64>>) {
         let mut state = self.state.lock().unwrap();
@@ -336,6 +342,7 @@ impl InstallProgress {
             size,
             bytes: 0,
             connected: false,
+            transferring: false,
         }
     }
     pub(crate) fn verifying(&mut self) {
@@ -344,13 +351,7 @@ impl InstallProgress {
         state.activity = "Verifying installation".into();
     }
     pub(crate) fn finish(&mut self) {
-        {
-            let mut state = self.state.lock().unwrap();
-            state.stop_transfer(Instant::now());
-            state.success = true;
-            state.activity = "Installed successfully".into();
-        }
-        self.bar.finish();
+        self.finish_with_message("Installed successfully");
     }
 }
 pub(crate) struct DownloadProgress {
@@ -359,10 +360,16 @@ pub(crate) struct DownloadProgress {
     size: Option<u64>,
     bytes: u64,
     connected: bool,
+    transferring: bool,
 }
 impl DownloadProgress {
     pub(crate) fn connecting(&mut self) {
-        self.state.lock().unwrap().activity = "Connecting / waiting for response".into();
+        let mut state = self.state.lock().unwrap();
+        if !self.connected {
+            state.connections += 1;
+            self.connected = true;
+        }
+        state.activity = "Connecting / waiting for response".into();
     }
     pub(crate) fn response_size(&mut self, size: Option<u64>) {
         let mut state = self.state.lock().unwrap();
@@ -373,11 +380,17 @@ impl DownloadProgress {
                 state.known_bytes = state.known_bytes.saturating_add(size);
             }
         }
-        if state.connections == 0 {
-            state.transfer_started = Some(Instant::now());
+        if !self.connected {
+            state.connections += 1;
+            self.connected = true;
         }
-        state.connections += 1;
-        self.connected = true;
+        if !self.transferring {
+            if state.transfers == 0 {
+                state.transfer_started = Some(Instant::now());
+            }
+            state.transfers += 1;
+            self.transferring = true;
+        }
         state.activity = "Downloading".into();
     }
     pub(crate) fn advance(&mut self, bytes: u64) {
@@ -396,7 +409,12 @@ impl DownloadProgress {
         state.cached += 1;
         state.completed += 1;
         state.last = self.label.clone();
-        state.activity = "Cached".into();
+        state.activity = if state.transfers > 0 {
+            "Downloading"
+        } else {
+            "Cached"
+        }
+        .into();
     }
     pub(crate) fn completed(&mut self) {
         let mut state = self.state.lock().unwrap();
@@ -406,7 +424,12 @@ impl DownloadProgress {
         }
         state.completed += 1;
         state.last = self.label.clone();
-        state.activity = "Verified".into();
+        state.activity = if state.transfers > usize::from(self.transferring) {
+            "Downloading"
+        } else {
+            "Verified"
+        }
+        .into();
     }
 }
 impl Drop for DownloadProgress {
@@ -414,8 +437,11 @@ impl Drop for DownloadProgress {
         if self.connected {
             let mut state = self.state.lock().unwrap();
             state.connections -= 1;
-            if state.connections == 0 {
-                state.stop_transfer(Instant::now());
+            if self.transferring {
+                state.transfers -= 1;
+                if state.transfers == 0 {
+                    state.stop_transfer(Instant::now());
+                }
             }
         }
     }
@@ -550,6 +576,56 @@ mod tests {
         assert!(panel.contains("Connecting / waiting for response"));
         assert!(panel.contains("loader.jar"));
         assert!(panel.contains("maven.fabricmc.net"));
+    }
+    #[test]
+    fn waiting_connections_and_overlapping_transfers_are_accounted_separately() {
+        let mut progress = InstallProgress::new("parallel").unwrap();
+        progress.plan([Some(1), Some(1)]);
+        let mut first = progress.begin("first", "https://example.com/a", Some(1));
+        let mut second = progress.begin("second", "https://example.com/b", Some(1));
+        first.connecting();
+        second.connecting();
+        {
+            let state = progress.state.lock().unwrap();
+            assert_eq!((state.connections, state.transfers), (2, 0));
+            assert!(state.transfer_started.is_none());
+        }
+        first.response_size(None);
+        drop(first);
+        {
+            let state = progress.state.lock().unwrap();
+            assert_eq!((state.connections, state.transfers), (1, 0));
+            assert!(state.transfer_started.is_none());
+        }
+        drop(second);
+        assert_eq!(progress.state.lock().unwrap().connections, 0);
+    }
+    #[test]
+    fn finishing_with_a_live_transfer_preserves_its_connection_accounting() {
+        let mut progress = InstallProgress::new("test").unwrap();
+        progress.plan([Some(1)]);
+        let mut file = progress.begin("file", "https://example.com", Some(1));
+        file.connecting();
+        file.response_size(None);
+        progress.finish_with_message("Manifest ready\n\x1b[31m!");
+        drop(file);
+        let state = progress.state.lock().unwrap();
+        assert_eq!((state.connections, state.transfers), (0, 0));
+        assert!(state.success);
+        assert_eq!(state.activity, "Manifest ready!");
+        assert!(state.resolving_since.is_none());
+    }
+    #[test]
+    fn panel_handles_extremely_narrow_terminal_widths() {
+        let state = State::new("test");
+        for width in 4..=8 {
+            let rendered = state.render(width, Instant::now());
+            assert!(
+                rendered
+                    .lines()
+                    .all(|line| console::measure_text_width(line) <= width)
+            );
+        }
     }
     #[test]
     fn rate_uses_only_transferred_bytes_and_transfer_time() {

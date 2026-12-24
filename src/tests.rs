@@ -1,0 +1,1698 @@
+use super::*;
+use std::{
+    collections::HashMap,
+    net::TcpListener,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::Duration,
+};
+
+static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+#[test]
+fn installed_list_uses_index_offline_and_applies_query_and_limit() {
+    let _home = Home::new();
+    graph()
+        .unwrap()
+        .transaction(|tx| {
+            for id in ["Alpha", "beta", "gamma"] {
+                tx.upsert_node(&version_key(id), None)?;
+            }
+            tx.set_root("profile:a:version", &version_key("Alpha"), false)?;
+            tx.set_root("manual:version:Alpha", &version_key("Alpha"), true)?;
+            tx.set_root("profile:b:version", &version_key("beta"), false)?;
+            tx.set_root("manual:version:gamma", &version_key("gamma"), true)?;
+            Ok(())
+        })
+        .unwrap();
+    let client = Client::test("http://127.0.0.1:0".into());
+    let list = |query: Option<&str>, limit| {
+        list_versions(
+            &client,
+            true,
+            query.map(str::to_owned),
+            false,
+            VersionSort::Newest,
+            limit,
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        list(None, None),
+        vec![
+            ("Alpha".into(), "manual".into()),
+            ("beta".into(), "automatic".into()),
+            ("gamma".into(), "manual".into()),
+        ]
+    );
+    assert_eq!(
+        list(Some("A"), Some(2)),
+        vec![
+            ("Alpha".into(), "manual".into()),
+            ("beta".into(), "automatic".into())
+        ]
+    );
+    assert!(list(None, Some(0)).is_empty());
+    assert!(list(Some("missing"), None).is_empty());
+}
+
+#[test]
+fn installed_list_cli_rejects_manifest_only_options_and_old_command() {
+    assert!(Cli::try_parse_from(["icraftmc", "list", "--installed", "A", "--limit", "2"]).is_ok());
+    assert!(Cli::try_parse_from(["icraftmc", "list", "--installed", "--release-only"]).is_err());
+    assert!(Cli::try_parse_from(["icraftmc", "list", "--installed", "--sort", "id"]).is_err());
+    assert!(Cli::try_parse_from(["icraftmc", "versions"]).is_err());
+}
+
+#[test]
+fn profile_create_cli_accepts_positional_version_and_username_options() {
+    for (option, fabric) in [("--username", false), ("-u", true)] {
+        let mut args = vec![
+            "icraftmc", "profile", "create", "survival", "1.0", option, "Alex",
+        ];
+        if fabric {
+            args.push("--fabric");
+        }
+        let cli = Cli::try_parse_from(args).unwrap();
+        match cli.command {
+            Top::Profile {
+                command:
+                    Profile::Create {
+                        name,
+                        version,
+                        username,
+                        fabric: enabled,
+                    },
+            } => {
+                assert_eq!(
+                    (name.as_str(), version.as_str(), username.as_str(), enabled),
+                    ("survival", "1.0", "Alex", fabric)
+                );
+            }
+            _ => panic!("expected profile create"),
+        }
+    }
+    assert!(
+        Cli::try_parse_from([
+            "icraftmc",
+            "profile",
+            "create",
+            "survival",
+            "--username",
+            "Alex"
+        ])
+        .is_err()
+    );
+    assert!(Cli::try_parse_from(["icraftmc", "profile", "create", "survival", "1.0"]).is_err());
+    assert!(
+        Cli::try_parse_from([
+            "icraftmc",
+            "profile",
+            "create",
+            "survival",
+            "--version",
+            "1.0",
+            "-u",
+            "Alex"
+        ])
+        .is_err()
+    );
+}
+
+#[test]
+fn download_concurrency_override_validates_bounds() {
+    use std::ffi::OsStr;
+    assert_eq!(download_concurrency(None).unwrap(), 16);
+    for value in ["1", "16", "128"] {
+        assert_eq!(
+            download_concurrency(Some(OsStr::new(value))).unwrap(),
+            value.parse::<usize>().unwrap()
+        );
+    }
+    for value in ["", "0", "129", "-1", "abc", "99999999999999999999999999999"] {
+        assert!(download_concurrency(Some(OsStr::new(value))).is_err());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        assert!(download_concurrency(Some(OsStr::from_bytes(b"\xff"))).is_err());
+    }
+}
+
+#[test]
+fn download_progress_streams_before_completion() {
+    let home = Home::new();
+    // The server withholds the last chunk until the observer has inspected progress.
+    // Exercise declared size, HTTP length fallback, and an unknown chunked total.
+    for (index, declared, chunked, aggregate) in [
+        (0, Some(8192), false, false),
+        (1, None, false, false),
+        (2, None, true, false),
+        (3, Some(8192), true, true),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = Client::test(format!("http://{}", listener.local_addr().unwrap()));
+        let (release, resume) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 8192];
+            stream.read(&mut request).unwrap();
+            if chunked {
+                stream.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n1000\r\n").unwrap();
+            } else {
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 8192\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+            }
+            stream.write_all(&[b'x'; 4096]).unwrap();
+            if chunked {
+                stream.write_all(b"\r\n").unwrap();
+            }
+            stream.flush().unwrap();
+            resume.recv_timeout(Duration::from_secs(5)).unwrap();
+            if chunked {
+                stream.write_all(b"1000\r\n").unwrap();
+            }
+            stream.write_all(&[b'x'; 4096]).unwrap();
+            if chunked {
+                stream.write_all(b"\r\n0\r\n\r\n").unwrap();
+            }
+        });
+        let mut progress = InstallProgress::new("stream").unwrap();
+        progress.plan([if aggregate { Some(8192) } else { declared }]);
+        let observer = progress.observer();
+        let observer = thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while observer.snapshot().network < 4096 && std::time::Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(2));
+            }
+            let stats = observer.snapshot();
+            let snapshot = (stats.network, stats.total, stats.completed);
+            release.send(()).unwrap();
+            snapshot
+        });
+        let path = home.dir.join(format!("stream-{index}"));
+        download_with_progress(
+            &client,
+            "https://piston-meta.mojang.com/slow",
+            &path,
+            Some(&sha(&[b'x'; 8192])),
+            declared,
+            "streamed artifact",
+            Some(&mut progress),
+        )
+        .unwrap();
+        let (position, length, completed_before_eof) = observer.join().unwrap();
+        assert_eq!(completed_before_eof, 0);
+        server.join().unwrap();
+        assert_eq!(
+            position, 4096,
+            "progress must advance before the last chunk arrives"
+        );
+        assert_eq!(
+            length,
+            if chunked && !aggregate {
+                None
+            } else {
+                Some(8192)
+            }
+        );
+        let stats = progress.observer().snapshot();
+        assert_eq!(stats.network, 8192);
+        assert_eq!(stats.completed, 1);
+        assert_eq!(stats.cached, 0);
+        assert_eq!(fs::read(path).unwrap(), [b'x'; 8192]);
+    }
+}
+
+#[test]
+fn download_progress_counts_indexed_cache_without_network() {
+    let home = Home::new();
+    let client = Client::test("http://127.0.0.1:0".into());
+    let mut progress = InstallProgress::new("cached").unwrap();
+    progress.plan([Some(6), Some(6)]);
+    for (name, size) in [("first.jar", Some(6)), ("second.jar", Some(6))] {
+        let path = home.dir.join(name);
+        fs::write(&path, b"cached").unwrap();
+        graph()
+            .unwrap()
+            .transaction(|tx| tx.upsert_node(&file_key(&path), Some(&path)))
+            .unwrap();
+        download_with_progress(
+            &client,
+            "unused",
+            &path,
+            Some(&sha(b"cached")),
+            size,
+            name,
+            Some(&mut progress),
+        )
+        .unwrap();
+    }
+    let stats = progress.observer().snapshot();
+    assert_eq!(stats.processed, 12);
+    assert_eq!(stats.network, 0);
+    assert_eq!(stats.completed, 2);
+    assert_eq!(stats.cached, 2);
+    assert_eq!(stats.total, Some(12));
+}
+
+#[test]
+fn download_progress_integrity_failure_removes_partial_and_stops_on_drop() {
+    let home = Home::new();
+    let server = Fixture::new(HashMap::from([("/bad".into(), b"bad".to_vec())]));
+    let path = home.dir.join("bad.jar");
+    let mut progress = InstallProgress::new("bad").unwrap();
+    progress.plan([Some(3)]);
+    let observer = progress.observer();
+    assert!(
+        download_with_progress(
+            &Client::test(server.base.clone()),
+            "https://piston-meta.mojang.com/bad",
+            &path,
+            Some(&sha(b"good")),
+            Some(3),
+            "bad.jar",
+            Some(&mut progress)
+        )
+        .is_err()
+    );
+    assert!(!path.exists());
+    assert!(fs::read_dir(&home.dir).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("bad.tmp-")
+    }));
+    drop(progress);
+    let stats = observer.snapshot();
+    assert!(stats.stopped);
+    assert!(!stats.success);
+    assert_eq!(stats.completed, 0);
+}
+
+struct Home {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    previous: Option<std::ffi::OsString>,
+    dir: PathBuf,
+}
+impl Home {
+    fn new() -> Self {
+        let lock = ENV_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "icraft-fixture-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let previous = std::env::var_os("HOME");
+        // The test-only lock serializes all HOME-mutating fixture tests.
+        unsafe { std::env::set_var("HOME", &dir) };
+        Self {
+            _lock: lock,
+            previous,
+            dir,
+        }
+    }
+}
+impl Drop for Home {
+    fn drop(&mut self) {
+        if let Some(value) = self.previous.take() {
+            unsafe { std::env::set_var("HOME", value) };
+        } else {
+            unsafe { std::env::remove_var("HOME") };
+        }
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+struct Fixture {
+    base: String,
+    requests: Arc<Mutex<HashMap<String, usize>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+impl Fixture {
+    fn new(routes: HashMap<String, Vec<u8>>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let routes = Arc::new(routes);
+        let stop = Arc::new(AtomicBool::new(false));
+        let requests = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
+        let counts = requests.clone();
+        let (r, s) = (routes.clone(), stop.clone());
+        let thread = thread::spawn(move || {
+            while !s.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                        let mut request = [0u8; 8192];
+                        let n = stream.read(&mut request).unwrap_or(0);
+                        let line = String::from_utf8_lossy(&request[..n]);
+                        let path = line
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or("/")
+                            .split('?')
+                            .next()
+                            .unwrap_or("/");
+                        *counts.lock().unwrap().entry(path.to_owned()).or_default() += 1;
+                        let body = r.get(path).cloned();
+                        let (status, bytes) =
+                            body.map_or(("404 Not Found", b"missing".to_vec()), |b| ("200 OK", b));
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            bytes.len()
+                        );
+                        let _ = stream.write_all(&bytes);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2))
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            base,
+            requests,
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+fn sha(bytes: &[u8]) -> String {
+    hex::encode(Sha1::digest(bytes))
+}
+fn fixture_manifest(meta: &[u8]) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({"versions":[
+        {"id":"1.0","type":"release","url":"https://piston-meta.mojang.com/version.json","sha1":sha(meta),"size":meta.len()},
+        {"id":"snap","type":"snapshot","url":"https://piston-meta.mojang.com/version.json"}
+    ]})).unwrap()
+}
+
+fn dependency_fixture_version(id: &str, dependencies: Value) -> Value {
+    let bytes = id.as_bytes();
+    serde_json::json!({
+        "id": format!("{id}-v"), "project_id": id, "version_type": "release",
+        "game_versions": ["1.0"], "loaders": ["fabric"], "dependencies": dependencies,
+        "files": [{"primary": true, "filename": format!("{id}.jar"),
+            "url": format!("https://api.modrinth.com/{id}.jar"),
+            "size": bytes.len(), "hashes": {"sha1": sha(bytes)}}]
+    })
+}
+
+fn dependency_fixture(routes: Vec<(&str, Value)>) -> Fixture {
+    let mut entries = HashMap::new();
+    for (id, version) in routes {
+        entries.insert(
+            format!("/v2/project/{id}"),
+            serde_json::to_vec(&serde_json::json!({
+                "id": id, "slug": id, "project_type": "mod"
+            }))
+            .unwrap(),
+        );
+        entries.insert(
+            format!("/v2/project/{id}/version"),
+            serde_json::to_vec(&vec![version.clone()]).unwrap(),
+        );
+        entries.insert(
+            format!("/v2/version/{id}-v"),
+            serde_json::to_vec(&version).unwrap(),
+        );
+        entries.insert(format!("/{id}.jar"), id.as_bytes().to_vec());
+    }
+    Fixture::new(entries)
+}
+
+fn dependency_profile(name: &str) {
+    save(
+        name,
+        &ProfileData {
+            version: "1.0".into(),
+            username: "Alex".into(),
+            fabric: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn modrinth_dependencies_are_recursive_reused_and_cycle_safe() {
+    let _home = Home::new();
+    dependency_profile("one");
+    let dep = |id: &str| serde_json::json!({"dependency_type":"required", "project_id":id, "version_id":format!("{id}-v")});
+    let server = dependency_fixture(vec![
+        (
+            "a",
+            dependency_fixture_version("a", serde_json::json!([dep("b"), dep("c")])),
+        ),
+        (
+            "b",
+            dependency_fixture_version("b", serde_json::json!([dep("c")])),
+        ),
+        (
+            "c",
+            dependency_fixture_version("c", serde_json::json!([dep("a")])),
+        ),
+        (
+            "d",
+            dependency_fixture_version("d", serde_json::json!([dep("c")])),
+        ),
+    ]);
+    let client = Client::test(server.base.clone());
+    add_project(&client, "one", "a", false).unwrap();
+    add_project(&client, "one", "d", false).unwrap();
+    let projects = managed_projects("one").unwrap();
+    assert_eq!(projects.len(), 4);
+    for id in ["a", "b", "c", "d"] {
+        assert_eq!(
+            fs::read(
+                profile_path("one")
+                    .unwrap()
+                    .join(format!("game/mods/{id}.jar"))
+            )
+            .unwrap(),
+            id.as_bytes()
+        );
+        assert_eq!(
+            server.requests.lock().unwrap().get(&format!("/{id}.jar")),
+            Some(&1)
+        );
+    }
+}
+
+#[test]
+fn shared_version_and_fabric_files_remain_until_last_reference() {
+    let _home = Home::new();
+    let store = root().unwrap().join("store");
+    let shared = store.join("libraries/shared.jar");
+    let first = store.join("versions/one/one.jar");
+    let second = store.join("versions/two/two.jar");
+    let fabric = store.join("fabric/one.json");
+    for path in [&shared, &first, &second, &fabric] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"fixture").unwrap();
+    }
+    graph()
+        .unwrap()
+        .transaction(|tx| {
+            register_files(tx, &version_key("one"), &[shared.clone(), first.clone()])?;
+            register_files(tx, &version_key("two"), &[shared.clone(), second.clone()])?;
+            register_files(tx, &fabric_key("one"), &[shared.clone(), fabric.clone()])?;
+            tx.set_root("manual:version:one", &version_key("one"), true)?;
+            tx.set_root("manual:version:two", &version_key("two"), true)?;
+            tx.set_root("profile:p:fabric", &fabric_key("one"), false)?;
+            tx.remove_root("manual:version:one")?;
+            collect_orphans(tx)
+        })
+        .unwrap();
+    assert!(!first.exists());
+    assert!(shared.exists());
+    graph()
+        .unwrap()
+        .transaction(|tx| {
+            tx.remove_root("manual:version:two")?;
+            collect_orphans(tx)
+        })
+        .unwrap();
+    assert!(!second.exists());
+    assert!(shared.exists());
+    graph()
+        .unwrap()
+        .transaction(|tx| {
+            tx.remove_root("profile:p:fabric")?;
+            collect_orphans(tx)
+        })
+        .unwrap();
+    assert!(!shared.exists());
+    assert!(!fabric.exists());
+}
+
+#[test]
+fn removing_roots_preserves_shared_and_manual_dependencies() {
+    let _home = Home::new();
+    dependency_profile("one");
+    dependency_profile("two");
+    let dependency = serde_json::json!([{ "dependency_type": "required", "project_id": "b", "version_id": "b-v" }]);
+    let server = dependency_fixture(vec![
+        ("a", dependency_fixture_version("a", dependency.clone())),
+        ("c", dependency_fixture_version("c", dependency)),
+        ("b", dependency_fixture_version("b", serde_json::json!([]))),
+    ]);
+    let client = Client::test(server.base.clone());
+    add_project(&client, "one", "a", false).unwrap();
+    add_project(&client, "one", "c", false).unwrap();
+    add_project(&client, "two", "a", false).unwrap();
+    add_project(&client, "one", "b", false).unwrap();
+    remove_project("one", "a").unwrap();
+    remove_project("one", "c").unwrap();
+    assert_eq!(
+        fs::read(profile_path("one").unwrap().join("game/mods/b.jar")).unwrap(),
+        b"b"
+    );
+    remove_project("one", "b").unwrap();
+    assert!(
+        !profile_path("one")
+            .unwrap()
+            .join("game/mods/b.jar")
+            .exists()
+    );
+    assert_eq!(
+        fs::read(profile_path("two").unwrap().join("game/mods/b.jar")).unwrap(),
+        b"b"
+    );
+    remove_project("two", "a").unwrap();
+    assert!(
+        !root()
+            .unwrap()
+            .join("store/modrinth")
+            .join(sha(b"b"))
+            .exists()
+    );
+    assert!(managed_projects("two").unwrap().is_empty());
+}
+
+#[test]
+fn modrinth_optional_dependencies_are_opt_in_and_recursive() {
+    let _home = Home::new();
+    dependency_profile("default");
+    dependency_profile("optional");
+    let server = dependency_fixture(vec![
+        (
+            "a",
+            dependency_fixture_version(
+                "a",
+                serde_json::json!([
+                    {"dependency_type":"required", "project_id":"b", "version_id":"b-v"},
+                    {"dependency_type":"optional", "project_id":"c", "version_id":"c-v"},
+                    {"dependency_type":"incompatible", "project_id":"absent"}
+                ]),
+            ),
+        ),
+        (
+            "b",
+            dependency_fixture_version(
+                "b",
+                serde_json::json!([
+                    {"dependency_type":"optional", "project_id":"d", "version_id":"d-v"}
+                ]),
+            ),
+        ),
+        (
+            "c",
+            dependency_fixture_version(
+                "c",
+                serde_json::json!([
+                    {"dependency_type":"required", "project_id":"e", "version_id":"e-v"},
+                    {"dependency_type":"optional", "version_id":"d-v"}
+                ]),
+            ),
+        ),
+        (
+            "d",
+            dependency_fixture_version(
+                "d",
+                serde_json::json!([
+                    {"dependency_type":"optional", "project_id":"a", "version_id":"a-v"}
+                ]),
+            ),
+        ),
+        ("e", dependency_fixture_version("e", serde_json::json!([]))),
+    ]);
+    let client = Client::test(server.base.clone());
+    add_project(&client, "default", "a", false).unwrap();
+    let mut ids: Vec<_> = managed_projects("default")
+        .unwrap()
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    ids.sort();
+    assert_eq!(ids, ["a", "b"]);
+
+    add_project(&client, "optional", "a", true).unwrap();
+    let mut ids: Vec<_> = managed_projects("optional")
+        .unwrap()
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    ids.sort();
+    assert_eq!(ids, ["a", "b", "c", "d", "e"]);
+    for id in ["a", "b", "c", "d", "e"] {
+        assert_eq!(
+            fs::read(
+                profile_path("optional")
+                    .unwrap()
+                    .join(format!("game/mods/{id}.jar"))
+            )
+            .unwrap(),
+            id.as_bytes()
+        );
+        assert_eq!(
+            server.requests.lock().unwrap().get(&format!("/{id}.jar")),
+            Some(&1)
+        );
+    }
+}
+
+#[test]
+fn modrinth_optional_dependency_conflicts_roll_back() {
+    let _home = Home::new();
+    dependency_profile("one");
+    let server = dependency_fixture(vec![
+        ("b", dependency_fixture_version("b", serde_json::json!([]))),
+        (
+            "a",
+            dependency_fixture_version(
+                "a",
+                serde_json::json!([
+                    {"dependency_type":"optional", "project_id":"b", "version_id":"b-v"},
+                    {"dependency_type":"optional", "project_id":"b", "version_id":"other-v"}
+                ]),
+            ),
+        ),
+    ]);
+    let client = Client::test(server.base.clone());
+    add_project(&client, "one", "b", false).unwrap();
+    assert!(add_project(&client, "one", "a", true).is_err());
+    let projects = managed_projects("one").unwrap();
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0].id, "b");
+    let mods = profile_path("one").unwrap().join("game/mods");
+    assert_eq!(fs::read(mods.join("b.jar")).unwrap(), b"b");
+    assert!(!mods.join("a.jar").exists());
+}
+
+#[test]
+fn modrinth_explicit_add_trusts_indexed_automatic_dependency() {
+    let _home = Home::new();
+    dependency_profile("one");
+    let server = dependency_fixture(vec![
+        (
+            "iris",
+            dependency_fixture_version(
+                "iris",
+                serde_json::json!([
+                    {"dependency_type":"required", "project_id":"sodium", "version_id":"sodium-v"}
+                ]),
+            ),
+        ),
+        (
+            "sodium",
+            dependency_fixture_version("sodium", serde_json::json!([])),
+        ),
+    ]);
+    let client = Client::test(server.base.clone());
+    add_project(&client, "one", "iris", false).unwrap();
+    add_project(&client, "one", "sodium", false).unwrap();
+    assert_eq!(managed_projects("one").unwrap().len(), 2);
+    assert_eq!(server.requests.lock().unwrap().get("/sodium.jar"), Some(&1));
+
+    let store = root().unwrap().join("store/modrinth").join(sha(b"sodium"));
+    fs::write(&store, b"corrupt").unwrap();
+    add_project(&client, "one", "iris", false).unwrap();
+    assert_eq!(fs::read(&store).unwrap(), b"corrupt");
+    fs::remove_file(&store).unwrap();
+    add_project(&client, "one", "sodium", false).unwrap();
+    assert!(!store.exists());
+    assert_eq!(server.requests.lock().unwrap().get("/sodium.jar"), Some(&1));
+    assert_eq!(managed_projects("one").unwrap().len(), 2);
+}
+
+#[test]
+fn modrinth_dependency_failures_preserve_existing_files() {
+    let _home = Home::new();
+    dependency_profile("one");
+    let required = |id: &str, version: &str| serde_json::json!({"dependency_type":"required", "project_id":id, "version_id":version});
+    let mut incompatible = dependency_fixture_version("b", serde_json::json!([]));
+    incompatible["loaders"] = serde_json::json!(["forge"]);
+    let server = dependency_fixture(vec![
+        (
+            "a",
+            dependency_fixture_version("a", serde_json::json!([required("b", "b-v")])),
+        ),
+        ("b", incompatible),
+        (
+            "missing",
+            dependency_fixture_version(
+                "missing",
+                serde_json::json!([required("absent", "absent-v")]),
+            ),
+        ),
+        (
+            "conflict",
+            dependency_fixture_version(
+                "conflict",
+                serde_json::json!([required("c", "c-v"), required("c", "other-v")]),
+            ),
+        ),
+        ("c", dependency_fixture_version("c", serde_json::json!([]))),
+    ]);
+    let client = Client::test(server.base.clone());
+    let mods = profile_path("one").unwrap().join("game/mods");
+    fs::create_dir_all(&mods).unwrap();
+    fs::write(mods.join("unrelated.jar"), b"keep").unwrap();
+    for query in ["a", "missing", "conflict"] {
+        assert!(
+            add_project(&client, "one", query, false).is_err(),
+            "{query}"
+        );
+        assert!(managed_projects("one").unwrap().is_empty());
+        assert_eq!(fs::read(mods.join("unrelated.jar")).unwrap(), b"keep");
+        assert!(!mods.join(format!("{query}.jar")).exists());
+    }
+}
+
+#[test]
+fn modrinth_existing_dependency_conflict_does_not_replace_it() {
+    let _home = Home::new();
+    dependency_profile("one");
+    let server = dependency_fixture(vec![
+        ("b", dependency_fixture_version("b", serde_json::json!([]))),
+        (
+            "a",
+            dependency_fixture_version(
+                "a",
+                serde_json::json!([
+                    {"dependency_type":"required", "project_id":"b", "version_id":"other-v"}
+                ]),
+            ),
+        ),
+    ]);
+    let client = Client::test(server.base.clone());
+    add_project(&client, "one", "b", false).unwrap();
+    assert!(add_project(&client, "one", "a", false).is_err());
+    let projects = managed_projects("one").unwrap();
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0].id, "b");
+    assert_eq!(
+        fs::read(profile_path("one").unwrap().join("game/mods/b.jar")).unwrap(),
+        b"b"
+    );
+}
+
+#[test]
+fn modrinth_projects_are_verified_shared_and_isolated() {
+    let _home = Home::new();
+    let jar = b"shared mod";
+    let metadata = serde_json::to_vec(
+        &serde_json::json!({"id":"abc123", "slug":"sodium", "project_type":"mod"}),
+    )
+    .unwrap();
+    let versions = serde_json::to_vec(&serde_json::json!([{
+        "version_type":"release", "game_versions":["1.0"], "loaders":["fabric"],
+        "files":[{"primary":true,"filename":"sodium.jar", "url":"https://api.modrinth.com/file.jar", "size":jar.len(), "hashes":{"sha1":sha(jar)}}]
+    }])).unwrap();
+    let server = Fixture::new(HashMap::from([
+        ("/v2/project/sodium".into(), metadata),
+        ("/v2/project/abc123/version".into(), versions),
+        ("/file.jar".into(), jar.to_vec()),
+    ]));
+    let client = Client::test(server.base.clone());
+    for name in ["one", "two"] {
+        save(
+            name,
+            &ProfileData {
+                version: "1.0".into(),
+                username: "Alex".into(),
+                fabric: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        add_project(&client, name, "sodium", false).unwrap();
+    }
+    assert_eq!(server.requests.lock().unwrap().get("/file.jar"), Some(&1));
+    let one = profile_path("one").unwrap().join("game/mods/sodium.jar");
+    let two = profile_path("two").unwrap().join("game/mods/sodium.jar");
+    assert_eq!(fs::read(&one).unwrap(), jar);
+    add_project(&client, "one", "sodium", false).unwrap();
+    fs::remove_file(&one).unwrap();
+    fs::write(&one, b"user file").unwrap();
+    assert!(remove_project("one", "sodium").is_err());
+    assert_eq!(fs::read(&one).unwrap(), b"user file");
+    remove_project("two", "abc123").unwrap();
+    assert!(!two.exists());
+    assert!(
+        root()
+            .unwrap()
+            .join("store/modrinth")
+            .join(sha(jar))
+            .exists()
+    );
+}
+
+#[test]
+fn modrinth_rejects_unverified_and_incompatible_content() {
+    let _home = Home::new();
+    save(
+        "one",
+        &ProfileData {
+            version: "1.0".into(),
+            username: "Alex".into(),
+            fabric: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let metadata = serde_json::to_vec(
+        &serde_json::json!({"id":"abc123", "slug":"example", "project_type":"mod"}),
+    )
+    .unwrap();
+    let versions = serde_json::to_vec(&serde_json::json!([{
+        "version_type":"release", "game_versions":["1.0"], "loaders":["fabric"],
+        "files":[{"filename":"example.jar", "url":"https://api.modrinth.com/file.jar", "hashes":{"sha1":sha(b"different")}}]
+    }])).unwrap();
+    let server = Fixture::new(HashMap::from([
+        ("/v2/project/example".into(), metadata),
+        ("/v2/project/abc123/version".into(), versions),
+        ("/file.jar".into(), b"actual".to_vec()),
+    ]));
+    assert!(add_project(&Client::test(server.base.clone()), "one", "example", false).is_err());
+    assert!(managed_projects("one").unwrap().is_empty());
+    assert!(
+        !profile_path("one")
+            .unwrap()
+            .join("game/mods/example.jar")
+            .exists()
+    );
+}
+
+#[test]
+fn legacy_iris_blocks_transitions_until_manually_removed() {
+    let _home = Home::new();
+    let mut profile: ProfileData = serde_json::from_value(serde_json::json!({
+        "version": "1.0", "username": "Alex", "fabric": true,
+        "iris": true, "managed_iris": "iris-old.jar"
+    }))
+    .unwrap();
+    save("old", &profile).unwrap();
+    let mods = profile_path("old").unwrap().join("game/mods");
+    fs::create_dir_all(&mods).unwrap();
+    fs::write(mods.join("iris-old.jar"), b"legacy iris").unwrap();
+    fs::write(mods.join("other.jar"), b"unrelated").unwrap();
+    assert!(clear_removed_legacy_iris("old", &mut profile).is_err());
+    assert!(profile.iris);
+    fs::remove_file(mods.join("iris-old.jar")).unwrap();
+    clear_removed_legacy_iris("old", &mut profile).unwrap();
+    profile.fabric = false;
+    profile.version = "1.1".into();
+    save("old", &profile).unwrap();
+    let saved = load("old").unwrap();
+    assert!(!saved.iris && saved.managed_iris.is_none());
+    assert!(!saved.fabric);
+    assert_eq!(saved.version, "1.1");
+    assert_eq!(fs::read(mods.join("other.jar")).unwrap(), b"unrelated");
+}
+
+#[test]
+fn active_profile_must_exist() {
+    let _home = Home::new();
+    assert!(active_profile(None).is_err());
+    save(
+        "one",
+        &ProfileData {
+            version: "1.0".into(),
+            username: "Alex".into(),
+            fabric: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    atomic(&root().unwrap().join("active-profile"), b"one").unwrap();
+    assert_eq!(active_profile(None).unwrap(), "one");
+    assert!(active_profile(Some("missing".into())).is_err());
+}
+
+#[test]
+fn manifest_refresh_falls_back_to_valid_cache() {
+    let _home = Home::new();
+    let metadata = b"{}";
+    let server = Fixture::new(HashMap::from([(
+        String::from("/mc/game/version_manifest_v2.json"),
+        fixture_manifest(metadata),
+    )]));
+    let client = Client::test(server.base.clone());
+    assert_eq!(manifest(&client).unwrap().versions.len(), 2);
+    let cache = root().unwrap().join("store/version_manifest_v2.json");
+    assert!(cache.is_file());
+    // A server with no manifest returns 404; the previously refreshed cache remains usable.
+    let unavailable = Client::test(Fixture::new(HashMap::new()).base.clone());
+    assert_eq!(manifest(&unavailable).unwrap().versions[0].id, "1.0");
+}
+
+#[test]
+fn fabric_name_only_library_downloads_from_maven_fixture() {
+    let _home = Home::new();
+    let library = b"fabric-library-jar";
+    let profile = serde_json::to_vec(&serde_json::json!({
+        "libraries": [
+            {"name":"net.fabricmc:tiny-remapper:0.10.3"},
+            {"name":"net.fabricmc:tiny-remapper:0.10.3"}
+        ]
+    }))
+    .unwrap();
+    let server = Fixture::new(HashMap::from([
+        (
+            "/v2/versions/loader/1.0".into(),
+            serde_json::to_vec(&serde_json::json!([
+                {"loader":{"stable":true,"version":"0.16.0"}}
+            ]))
+            .unwrap(),
+        ),
+        (
+            "/v2/versions/loader/1.0/0.16.0/profile/json".into(),
+            profile,
+        ),
+        (
+            "/net/fabricmc/tiny-remapper/0.10.3/tiny-remapper-0.10.3.jar".into(),
+            library.to_vec(),
+        ),
+    ]));
+    let mut p = ProfileData {
+        version: "1.0".into(),
+        username: "Alex".into(),
+        fabric: false,
+        ..Default::default()
+    };
+    enable_fabric(&Client::test(server.base.clone()), &mut p).unwrap();
+    assert!(p.fabric);
+    assert_eq!(
+        server
+            .requests
+            .lock()
+            .unwrap()
+            .get("/net/fabricmc/tiny-remapper/0.10.3/tiny-remapper-0.10.3.jar"),
+        Some(&1)
+    );
+    assert_eq!(
+        fs::read(
+            root()
+                .unwrap()
+                .join("store/libraries/net/fabricmc/tiny-remapper/0.10.3/tiny-remapper-0.10.3.jar")
+        )
+        .unwrap(),
+        library
+    );
+    let cached: Value =
+        serde_json::from_slice(&fs::read(root().unwrap().join("store/fabric/1.0.json")).unwrap())
+            .unwrap();
+    let (relative, url, _, _) = fabric_library(&cached["libraries"][0]).unwrap();
+    assert_eq!(
+        relative.to_string_lossy(),
+        "net/fabricmc/tiny-remapper/0.10.3/tiny-remapper-0.10.3.jar"
+    );
+    assert!(url.ends_with("/tiny-remapper-0.10.3.jar"));
+    assert!(fabric_coordinate("../../oops:bad:1").is_err());
+}
+
+#[test]
+fn component_metadata_shows_activity_while_server_withholds_response() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = Client::test(format!("http://{}", listener.local_addr().unwrap()));
+    let (requested, requests) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        for body in [
+            br#"[{"loader":{"stable":true,"version":"0.16.0"}}]"#.as_slice(),
+            br#"{"libraries":[]}"#.as_slice(),
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 8192];
+            let n = stream.read(&mut request).unwrap();
+            requested
+                .send(String::from_utf8_lossy(&request[..n]).into_owned())
+                .unwrap();
+            resume.recv_timeout(Duration::from_secs(5)).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(body).unwrap();
+        }
+    });
+    let mut progress =
+        InstallProgress::with_title("Installing Fabric for Minecraft", "1.0").unwrap();
+    let observer = progress.observer();
+    let fabric_client = client.clone();
+    let fabric = thread::spawn(move || fabric_loader(&fabric_client, "1.0", &mut progress));
+    for (path, activity) in [
+        ("/v2/versions/loader/1.0 ", "Fetching Fabric loaders"),
+        (
+            "/v2/versions/loader/1.0/0.16.0/profile/json ",
+            "Fetching Fabric profile",
+        ),
+    ] {
+        assert!(
+            requests
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .contains(path)
+        );
+        let panel = observer.render_after(Duration::from_secs(3));
+        assert!(panel.contains(activity), "{panel}");
+        assert!(panel.contains("Elapsed: 3s"), "{panel}");
+        release.send(()).unwrap();
+    }
+    fabric.join().unwrap().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn install_downloads_artifacts_concurrently() {
+    let _home = Home::new();
+    let old = std::env::var_os("ICRAFTMC_DOWNLOAD_CONCURRENCY");
+    unsafe { std::env::set_var("ICRAFTMC_DOWNLOAD_CONCURRENCY", "2") };
+    let jar = b"client";
+    let library = b"library";
+    let metadata = serde_json::to_vec(&serde_json::json!({
+        "id": "1.0", "libraries": [{"name": "fixture", "downloads": {"artifact": {
+            "path": "fixture/library.jar", "url": "https://piston-meta.mojang.com/library.jar",
+            "sha1": sha(library), "size": library.len()
+        }}}],
+        "downloads": {"client": {"url": "https://piston-meta.mojang.com/client.jar",
+            "sha1": sha(jar), "size": jar.len()}}
+    }))
+    .unwrap();
+    let manifest = fixture_manifest(&metadata);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = Client::test(format!("http://{}", listener.local_addr().unwrap()));
+    let server = thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut pending = Vec::new();
+        while pending.len() < 2 && std::time::Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut request = [0; 4096];
+                    let n = stream.read(&mut request).unwrap();
+                    let request = String::from_utf8_lossy(&request[..n]);
+                    let path = request.split_whitespace().nth(1).unwrap();
+                    let body = match path {
+                        "/mc/game/version_manifest_v2.json" => manifest.as_slice(),
+                        "/version.json" => metadata.as_slice(),
+                        "/client.jar" => {
+                            pending.push((stream, jar.as_slice()));
+                            continue;
+                        }
+                        "/library.jar" => {
+                            pending.push((stream, library.as_slice()));
+                            continue;
+                        }
+                        _ => panic!("unexpected request: {path}"),
+                    };
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .unwrap();
+                    stream.write_all(body).unwrap();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(2))
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+        let overlap = pending.len();
+        for (mut stream, body) in pending {
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(body);
+        }
+        overlap
+    });
+    let result = install(&client, "1.0");
+    match old {
+        Some(value) => unsafe { std::env::set_var("ICRAFTMC_DOWNLOAD_CONCURRENCY", value) },
+        None => unsafe { std::env::remove_var("ICRAFTMC_DOWNLOAD_CONCURRENCY") },
+    }
+    assert_eq!(server.join().unwrap(), 2, "artifact requests must overlap");
+    result.unwrap();
+    assert!(installed("1.0").unwrap());
+}
+
+#[test]
+fn install_downloads_assets_and_reuses_verified_cache() {
+    let _home = Home::new();
+    let jar = b"client";
+    let library = b"library";
+    let asset = b"asset";
+    let hash = sha(asset);
+    let index = serde_json::to_vec(&serde_json::json!({"objects": {
+        "fixture": {"hash": hash, "size": asset.len()},
+        "same bytes, another logical name": {"hash": hash, "size": asset.len()}
+    }}))
+    .unwrap();
+    let metadata = serde_json::to_vec(&serde_json::json!({
+        "id": "1.0", "libraries": [{"name": "fixture:library:1", "downloads": {
+            "artifact": {"path": "fixture/library.jar", "url": "https://piston-meta.mojang.com/library.jar",
+                "sha1": sha(library), "size": library.len()}
+        }}],
+        "downloads": {"client": {"url": "https://piston-meta.mojang.com/client.jar",
+            "sha1": sha(jar), "size": jar.len()}},
+        "assetIndex": {"id": "fixture", "url": "https://piston-meta.mojang.com/index.json",
+            "sha1": sha(&index), "size": index.len()}
+    }))
+    .unwrap();
+    let server = Fixture::new(HashMap::from([
+        (
+            "/mc/game/version_manifest_v2.json".into(),
+            fixture_manifest(&metadata),
+        ),
+        ("/version.json".into(), metadata.clone()),
+        ("/client.jar".into(), jar.to_vec()),
+        ("/library.jar".into(), library.to_vec()),
+        ("/index.json".into(), index),
+        (format!("/{}/{}", &hash[..2], hash), asset.to_vec()),
+    ]));
+    install(&Client::test(server.base.clone()), "1.0").unwrap();
+    assert_eq!(
+        fs::read(
+            root()
+                .unwrap()
+                .join("store/assets/objects")
+                .join(&hash[..2])
+                .join(&hash)
+        )
+        .unwrap(),
+        asset
+    );
+    assert_eq!(
+        server
+            .requests
+            .lock()
+            .unwrap()
+            .get(&format!("/{}/{}", &hash[..2], hash)),
+        Some(&1)
+    );
+    assert_eq!(server.requests.lock().unwrap().values().sum::<usize>(), 6);
+    // Metadata remains available but every artifact route now returns 404.
+    let cached = Fixture::new(HashMap::from([
+        (
+            "/mc/game/version_manifest_v2.json".into(),
+            fixture_manifest(&metadata),
+        ),
+        ("/version.json".into(), metadata),
+    ]));
+    install(&Client::test(cached.base.clone()), "1.0").unwrap();
+    assert_eq!(cached.requests.lock().unwrap().values().sum::<usize>(), 0);
+    assert!(installed("1.0").unwrap());
+}
+
+#[test]
+fn profile_creation_installs_and_reuses_indexed_version() {
+    let _home = Home::new();
+    let jar = b"fixture-client";
+    let metadata = serde_json::to_vec(&serde_json::json!({
+        "id": "1.0", "libraries": [],
+        "downloads": {"client": {"url": "https://piston-meta.mojang.com/client.jar",
+            "sha1": sha(jar), "size": jar.len()}}
+    }))
+    .unwrap();
+    let server = Fixture::new(HashMap::from([
+        (
+            "/mc/game/version_manifest_v2.json".into(),
+            fixture_manifest(&metadata),
+        ),
+        ("/version.json".into(), metadata),
+        ("/client.jar".into(), jar.to_vec()),
+    ]));
+    let client = Client::test(server.base.clone());
+    create(&client, "first", "1.0", "player", false).unwrap();
+    assert!(installed("1.0").unwrap());
+    assert_eq!(load("first").unwrap().version, "1.0");
+    assert_eq!(
+        fs::read(root().unwrap().join("store/versions/1.0/1.0.jar")).unwrap(),
+        jar
+    );
+    for dir in ["saves", "config", "mods", "resourcepacks", "shaderpacks"] {
+        assert!(
+            profile_path("first")
+                .unwrap()
+                .join("game")
+                .join(dir)
+                .is_dir()
+        );
+    }
+    assert_eq!(server.requests.lock().unwrap().values().sum::<usize>(), 3);
+
+    // SQLite, not the presence of the shared file, determines whether to download again.
+    fs::remove_file(root().unwrap().join("store/versions/1.0/1.0.jar")).unwrap();
+    create(&client, "second", "1.0", "player", false).unwrap();
+    assert_eq!(server.requests.lock().unwrap().values().sum::<usize>(), 3);
+    assert_eq!(load("second").unwrap().version, "1.0");
+    let roots = graph().unwrap().transaction(|tx| tx.roots()).unwrap();
+    assert!(
+        roots
+            .iter()
+            .any(|r| r.root == "profile:first:version" && !r.manual)
+    );
+    assert!(
+        roots
+            .iter()
+            .any(|r| r.root == "profile:second:version" && !r.manual)
+    );
+    assert!(!roots.iter().any(|r| r.root == "manual:version:1.0"));
+}
+
+#[test]
+fn profile_creation_enables_and_reuses_fabric() {
+    let _home = Home::new();
+    let jar = b"fixture-client";
+    let metadata = serde_json::to_vec(&serde_json::json!({
+        "id": "1.0", "libraries": [],
+        "downloads": {"client": {"url": "https://piston-meta.mojang.com/client.jar",
+            "sha1": sha(jar), "size": jar.len()}}
+    }))
+    .unwrap();
+    let server = Fixture::new(HashMap::from([
+        (
+            "/mc/game/version_manifest_v2.json".into(),
+            fixture_manifest(&metadata),
+        ),
+        ("/version.json".into(), metadata),
+        ("/client.jar".into(), jar.to_vec()),
+        (
+            "/v2/versions/loader/1.0".into(),
+            serde_json::to_vec(&serde_json::json!([
+                {"loader":{"stable":true,"version":"0.16.0"}}
+            ]))
+            .unwrap(),
+        ),
+        (
+            "/v2/versions/loader/1.0/0.16.0/profile/json".into(),
+            serde_json::to_vec(&serde_json::json!({"libraries":[]})).unwrap(),
+        ),
+    ]));
+    let client = Client::test(server.base.clone());
+    create(&client, "fabric", "1.0", "Alex", true).unwrap();
+    let profile = load("fabric").unwrap();
+    assert_eq!(profile.username, "Alex");
+    assert!(profile.fabric);
+    let roots = graph().unwrap().transaction(|tx| tx.roots()).unwrap();
+    assert!(
+        roots
+            .iter()
+            .any(|r| r.root == "profile:fabric:fabric" && !r.manual)
+    );
+    let requests = server.requests.lock().unwrap().values().sum::<usize>();
+    create(&client, "another", "1.0", "Alex", true).unwrap();
+    assert!(load("another").unwrap().fabric);
+    assert_eq!(
+        server.requests.lock().unwrap().values().sum::<usize>(),
+        requests
+    );
+}
+
+#[test]
+fn profile_creation_fabric_failure_does_not_create_profile() {
+    let _home = Home::new();
+    let jar = b"fixture-client";
+    let metadata = serde_json::to_vec(&serde_json::json!({
+        "id": "1.0", "libraries": [],
+        "downloads": {"client": {"url": "https://piston-meta.mojang.com/client.jar",
+            "sha1": sha(jar), "size": jar.len()}}
+    }))
+    .unwrap();
+    let server = Fixture::new(HashMap::from([
+        (
+            "/mc/game/version_manifest_v2.json".into(),
+            fixture_manifest(&metadata),
+        ),
+        ("/version.json".into(), metadata),
+        ("/client.jar".into(), jar.to_vec()),
+        ("/v2/versions/loader/1.0".into(), b"[]".to_vec()),
+    ]));
+    let client = Client::test(server.base.clone());
+    assert!(create(&client, "failed", "1.0", "Alex", true).is_err());
+    assert!(!profile_path("failed").unwrap().exists());
+    let roots = graph().unwrap().transaction(|tx| tx.roots()).unwrap();
+    assert!(!roots.iter().any(|r| r.root.starts_with("profile:failed:")));
+}
+
+#[test]
+fn profile_creation_failure_does_not_create_profile() {
+    let _home = Home::new();
+    let server = Fixture::new(HashMap::new());
+    let client = Client::test(server.base.clone());
+    assert!(create(&client, "failed", "1.0", "player", false).is_err());
+    assert!(!profile_path("failed").unwrap().exists());
+    assert!(!installed("1.0").unwrap());
+}
+
+#[test]
+fn install_verifies_downloads_and_rejects_hash_mismatch() {
+    let _home = Home::new();
+    let jar = b"fixture-client-jar";
+    let metadata = serde_json::to_vec(&serde_json::json!({"id":"1.0","downloads":{"client":{"url":"https://piston-meta.mojang.com/client.jar","sha1":sha(jar),"size":jar.len()}},"libraries":[]})).unwrap();
+    let manifest_bytes = fixture_manifest(&metadata);
+    let server = Fixture::new(HashMap::from([
+        (
+            String::from("/mc/game/version_manifest_v2.json"),
+            manifest_bytes,
+        ),
+        (String::from("/version.json"), metadata),
+        (String::from("/client.jar"), jar.to_vec()),
+    ]));
+    let client = Client::test(server.base.clone());
+    install(&client, "1.0").unwrap();
+    assert!(installed("1.0").unwrap());
+    assert!(!root().unwrap().join("profiles").exists());
+
+    let _ = fs::remove_dir_all(root().unwrap().join("store"));
+    fs::remove_file(root().unwrap().join("index.sqlite")).unwrap();
+    let bad = b"wrong-client-jar";
+    let metadata = serde_json::to_vec(&serde_json::json!({"id":"1.0","downloads":{"client":{"url":"https://piston-meta.mojang.com/client.jar","sha1":sha(jar),"size":jar.len()}},"libraries":[]})).unwrap();
+    let server = Fixture::new(HashMap::from([
+        (
+            String::from("/mc/game/version_manifest_v2.json"),
+            fixture_manifest(&metadata),
+        ),
+        (String::from("/version.json"), metadata),
+        (String::from("/client.jar"), bad.to_vec()),
+    ]));
+    assert!(install(&Client::test(server.base.clone()), "1.0").is_err());
+    assert!(!root().unwrap().join("store/versions/1.0/1.0.jar").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn profiles_are_isolated_and_launch_uses_profile_arguments() {
+    use std::os::unix::fs::PermissionsExt;
+    let _home = Home::new();
+    let jar = b"jar";
+    let metadata = serde_json::json!({"id":"1.0","mainClass":"fixture.Main","downloads":{"client":{"sha1":sha(jar),"size":jar.len()}},"libraries":[],"minecraftArguments":"--username ${auth_player_name} --gameDir ${game_directory} --assetsDir ${game_assets} --assetIndex ${assets_index_name}"});
+    let store = root().unwrap().join("store/versions/1.0");
+    fs::create_dir_all(&store).unwrap();
+    fs::write(
+        store.join("1.0.json"),
+        serde_json::to_vec(&metadata).unwrap(),
+    )
+    .unwrap();
+    fs::write(store.join("1.0.jar"), jar).unwrap();
+    graph()
+        .unwrap()
+        .transaction(|tx| {
+            register_files(
+                tx,
+                &version_key("1.0"),
+                &[store.join("1.0.json"), store.join("1.0.jar")],
+            )?;
+            tx.set_root("manual:version:1.0", &version_key("1.0"), true)
+        })
+        .unwrap();
+    for (name, username) in [("A", "Alex"), ("B", "Blair")] {
+        let dir = profile_path(name).unwrap();
+        fs::create_dir_all(dir.join("game/saves")).unwrap();
+        fs::create_dir_all(dir.join("game/mods")).unwrap();
+        fs::create_dir_all(dir.join("game/resourcepacks")).unwrap();
+        fs::create_dir_all(dir.join("game/shaderpacks")).unwrap();
+        save(
+            name,
+            &ProfileData {
+                version: "1.0".into(),
+                username: username.into(),
+                fabric: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    fs::write(
+        profile_path("A").unwrap().join("game/saves/only-a"),
+        b"save",
+    )
+    .unwrap();
+    assert!(
+        !profile_path("B")
+            .unwrap()
+            .join("game/saves/only-a")
+            .exists()
+    );
+    let bindir = _home.dir.join("bin");
+    fs::create_dir_all(&bindir).unwrap();
+    let capture = _home.dir.join("args");
+    let java = bindir.join("java");
+    fs::write(
+        &java,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
+            capture.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&java, fs::Permissions::from_mode(0o755)).unwrap();
+    let previous_path = std::env::var_os("PATH");
+    unsafe { std::env::set_var("PATH", &bindir) };
+    let profile_file = profile_path("A").unwrap().join("profile.json");
+    let mut legacy: Value = serde_json::from_slice(&fs::read(&profile_file).unwrap()).unwrap();
+    legacy["last_launch_username"] = "Previous".into();
+    let original = serde_json::to_vec(&legacy).unwrap();
+    fs::write(&profile_file, &original).unwrap();
+
+    assert_eq!(do_launch("A", None).unwrap(), 0);
+    let legacy_args = fs::read_to_string(&capture).unwrap();
+    assert!(legacy_args.contains("--assetIndex\nlegacy"));
+    assert!(legacy_args.contains(&format!(
+        "--assetsDir\n{}",
+        root().unwrap().join("store/assets").display()
+    )));
+    assert!(
+        fs::read_to_string(&capture)
+            .unwrap()
+            .contains("--username\nAlex")
+    );
+    assert_eq!(do_launch("A", Some("Override")).unwrap(), 0);
+    assert!(
+        fs::read_to_string(&capture)
+            .unwrap()
+            .contains("--username\nOverride")
+    );
+    assert_eq!(do_launch("A", None).unwrap(), 0);
+    assert!(
+        fs::read_to_string(&capture)
+            .unwrap()
+            .contains("--username\nAlex")
+    );
+    assert_eq!(fs::read(&profile_file).unwrap(), original);
+    assert!(do_launch("A", Some("bad name")).is_err());
+    assert_eq!(fs::read(&profile_file).unwrap(), original);
+    assert_eq!(do_launch("B", None).unwrap(), 0);
+    let args = fs::read_to_string(&capture).unwrap();
+    assert!(args.contains("--username\nBlair"));
+    assert!(args.contains(profile_path("B").unwrap().join("game").to_str().unwrap()));
+
+    // Modern version metadata supplies its own -cp, which must not override
+    // the launcher classpath with an empty value, with or without Fabric.
+    let library = root().unwrap().join("store/libraries/fixture/base.jar");
+    fs::create_dir_all(library.parent().unwrap()).unwrap();
+    fs::write(&library, b"base").unwrap();
+    let mut modern = metadata.clone();
+    modern.as_object_mut().unwrap().remove("minecraftArguments");
+    modern["libraries"] =
+        serde_json::json!([{"downloads":{"artifact":{"path":"fixture/base.jar"}}}]);
+    let assets_dir = root().unwrap().join("store/assets");
+    let index = serde_json::to_vec(&serde_json::json!({"objects": {}})).unwrap();
+    fs::create_dir_all(assets_dir.join("indexes")).unwrap();
+    fs::write(assets_dir.join("indexes/fixture-index.json"), &index).unwrap();
+    modern["assetIndex"] =
+        serde_json::json!({"id":"fixture-index", "sha1":sha(&index), "size":index.len()});
+    modern["assets"] = "different-name".into();
+    modern["arguments"] = serde_json::json!({"jvm":["-cp", "${classpath}"], "game":[
+        "--assetIndex", "${assets_index_name}", "--assetsDir", "${assets_root}",
+        "--username", "${auth_player_name}",
+        {"rules":[{"action":"allow","features":{"has_quick_plays_support":true}}],"value":["--quickPlayPath","${quickPlayPath}"]},
+        {"rules":[{"action":"allow","features":{"is_quick_play_singleplayer":true}}],"value":["--quickPlaySingleplayer","${quickPlaySingleplayer}"]},
+        {"rules":[{"action":"allow","features":{"is_quick_play_multiplayer":true}}],"value":["--quickPlayMultiplayer","${quickPlayMultiplayer}"]},
+        {"rules":[{"action":"allow","features":{"is_quick_play_realms":true}}],"value":["--quickPlayRealms","${quickPlayRealms}"]},
+        {"rules":[{"action":"allow","features":{"is_demo_user":true}}],"value":"--demo"},
+        {"rules":[{"action":"allow","features":{"has_custom_resolution":true}}],"value":["--width","${resolution_width}"]},
+        {"rules":[{"action":"allow","features":{"is_demo_user":false}}],"value":"--not-demo"},
+        {"rules":[{"action":"allow"},{"action":"disallow","os":{"name":os_name()}}],"value":"--excluded"},
+        {"rules":[{"action":"disallow"},{"action":"allow","os":{"name":os_name()}}],"value":["--included","yes"]}
+    ]});
+    fs::write(store.join("1.0.json"), serde_json::to_vec(&modern).unwrap()).unwrap();
+    let fabric_library_path = root()
+        .unwrap()
+        .join("store/libraries/net/fabricmc/loader/1/loader-1.jar");
+    fs::create_dir_all(fabric_library_path.parent().unwrap()).unwrap();
+    fs::write(&fabric_library_path, b"loader").unwrap();
+    let fabric_path = root().unwrap().join("store/fabric/1.0.json");
+    fs::create_dir_all(fabric_path.parent().unwrap()).unwrap();
+    fs::write(
+        &fabric_path,
+        serde_json::to_vec(&serde_json::json!({
+            "mainClass":"fixture.FabricMain",
+            "libraries":[{"name":"net.fabricmc:loader:1"}],
+            "arguments":{"game":[
+                {"rules":[{"action":"allow","features":{"is_quick_play_multiplayer":true}}],"value":["--quickPlayMultiplayer","${quickPlayMultiplayer}"]},
+                "--fabric-fixture"
+            ]}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    for fabric in [false, true] {
+        let mut profile = load("A").unwrap();
+        profile.fabric = fabric;
+        save("A", &profile).unwrap();
+        assert_eq!(do_launch("A", None).unwrap(), 0);
+        let captured = fs::read_to_string(&capture).unwrap();
+        let args: Vec<_> = captured.lines().collect();
+        let main = if fabric {
+            "fixture.FabricMain"
+        } else {
+            "fixture.Main"
+        };
+        let main_index = args.iter().position(|arg| *arg == main).unwrap();
+        let cp_index = args[..main_index]
+            .iter()
+            .rposition(|arg| *arg == "-cp")
+            .unwrap();
+        let paths: Vec<_> = std::env::split_paths(args[cp_index + 1]).collect();
+        assert!(paths.contains(&store.join("1.0.jar")));
+        assert!(paths.contains(&library));
+        assert_eq!(paths.contains(&fabric_library_path), fabric);
+        let game_args = &args[main_index + 1..];
+        assert!(
+            game_args
+                .windows(2)
+                .any(|pair| pair == ["--assetIndex", "fixture-index"])
+        );
+        assert!(
+            game_args
+                .windows(2)
+                .any(|pair| pair == ["--assetsDir", assets_dir.to_str().unwrap()])
+        );
+        assert!(
+            game_args
+                .windows(2)
+                .any(|pair| pair == ["--username", "Alex"])
+        );
+        assert_eq!(game_args.contains(&"--fabric-fixture"), fabric);
+        assert!(game_args.contains(&"--not-demo"));
+        assert!(
+            game_args
+                .windows(2)
+                .any(|pair| pair == ["--included", "yes"])
+        );
+        for excluded in [
+            "--quickPlayPath",
+            "--quickPlaySingleplayer",
+            "--quickPlayMultiplayer",
+            "--quickPlayRealms",
+            "--demo",
+            "--width",
+            "--excluded",
+        ] {
+            assert!(
+                !game_args.contains(&excluded),
+                "unexpected game argument: {excluded}"
+            );
+        }
+        assert!(!game_args.iter().any(|arg| arg.contains("${")));
+    }
+    if let Some(path) = previous_path {
+        unsafe { std::env::set_var("PATH", path) };
+    } else {
+        unsafe { std::env::remove_var("PATH") };
+    }
+}
+
+#[test]
+fn legacy_assets_are_rebuilt_from_shared_objects_per_profile() {
+    let home = Home::new();
+    let assets = home.dir.join("assets");
+    let game = home.dir.join("profile/game");
+    let contents = b"legacy sound";
+    let hash = sha(contents);
+    let object = assets.join("objects").join(&hash[..2]).join(&hash);
+    fs::create_dir_all(object.parent().unwrap()).unwrap();
+    fs::write(&object, contents).unwrap();
+    fs::create_dir_all(assets.join("indexes")).unwrap();
+    fs::write(
+        assets.join("indexes/old.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "virtual": true, "map_to_resources": true,
+            "objects": {"sound/test.ogg": {"hash": hash, "size": contents.len()}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let meta = serde_json::json!({"assetIndex": {"id": "old"}});
+    let virtual_dir = prepare_legacy_assets(&meta, &assets, &game, "old").unwrap();
+    assert_eq!(virtual_dir, assets.join("virtual/old"));
+    assert_eq!(
+        fs::read(virtual_dir.join("sound/test.ogg")).unwrap(),
+        contents
+    );
+    let mapped = game.join("resources/sound/test.ogg");
+    assert_eq!(fs::read(&mapped).unwrap(), contents);
+    fs::write(&mapped, b"corrupt").unwrap();
+    prepare_legacy_assets(&meta, &assets, &game, "old").unwrap();
+    assert_eq!(fs::read(mapped).unwrap(), contents);
+    let other = home.dir.join("other/game");
+    prepare_legacy_assets(&meta, &assets, &other, "old").unwrap();
+    assert_eq!(
+        fs::read(other.join("resources/sound/test.ogg")).unwrap(),
+        contents
+    );
+}
+
+#[test]
+fn legacy_arguments_preserve_quoted_values() {
+    assert_eq!(
+        legacy_args("--username \"A B\" --gameDir 'some path'"),
+        vec!["--username", "A B", "--gameDir", "some path"]
+    );
+}
+#[test]
+fn profile_roundtrip() {
+    let p = ProfileData {
+        version: "1.20.1".into(),
+        username: "Alex".into(),
+        fabric: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        serde_json::from_str::<ProfileData>(&serde_json::to_string(&p).unwrap())
+            .unwrap()
+            .version,
+        "1.20.1"
+    );
+}
+#[test]
+fn rejects_unsafe_profile_names() {
+    assert!(validate_name("../x").is_err());
+    assert!(validate_name("player_1").is_ok());
+}

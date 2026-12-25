@@ -1420,30 +1420,48 @@ fn modrinth_rejects_unverified_and_incompatible_content() {
 }
 
 #[test]
-fn legacy_iris_blocks_transitions_until_manually_removed() {
+fn profile_show_lists_only_installed_managed_projects() {
     let _home = Home::new();
-    let mut profile: ProfileData = serde_json::from_value(serde_json::json!({
-        "version": "1.0", "username": "Alex", "fabric": true,
-        "iris": true, "managed_iris": "iris-old.jar"
-    }))
-    .unwrap();
-    save("old", &profile).unwrap();
-    let mods = profile_path("old").unwrap().join("game/mods");
-    fs::create_dir_all(&mods).unwrap();
-    fs::write(mods.join("iris-old.jar"), b"legacy iris").unwrap();
-    fs::write(mods.join("other.jar"), b"unrelated").unwrap();
-    assert!(clear_removed_legacy_iris("old", &mut profile).is_err());
-    assert!(profile.iris);
-    fs::remove_file(mods.join("iris-old.jar")).unwrap();
-    clear_removed_legacy_iris("old", &mut profile).unwrap();
-    profile.fabric = false;
-    profile.version = "1.1".into();
-    save("old", &profile).unwrap();
-    let saved = load("old").unwrap();
-    assert!(!saved.iris && saved.managed_iris.is_none());
-    assert!(!saved.fabric);
-    assert_eq!(saved.version, "1.1");
-    assert_eq!(fs::read(mods.join("other.jar")).unwrap(), b"unrelated");
+    let profile = ProfileData {
+        version: "1.0".into(),
+        username: "Alex".into(),
+        fabric: true,
+    };
+    save("one", &profile).unwrap();
+    let settings = "{\n  \"version\": \"1.0\",\n  \"username\": \"Alex\",\n  \"fabric\": true\n}\n";
+    assert_eq!(profile_show("one").unwrap(), settings);
+
+    let projects = [
+        ManagedProject {
+            id: "iris-id".into(),
+            slug: "iris".into(),
+            category: "mod".into(),
+            filename: "iris.jar".into(),
+            sha1: "0".repeat(40),
+            version_id: None,
+        },
+        ManagedProject {
+            id: "sodium-id".into(),
+            slug: "sodium".into(),
+            category: "mod".into(),
+            filename: "sodium.jar".into(),
+            sha1: "1".repeat(40),
+            version_id: None,
+        },
+    ];
+    save_managed("one", &projects).unwrap();
+    graph()
+        .unwrap()
+        .transaction(|tx| {
+            let key = project_key("one", "iris-id");
+            tx.upsert_node(&key, None)?;
+            tx.set_root(&project_root("one", "iris-id"), &key, true)
+        })
+        .unwrap();
+    assert_eq!(
+        profile_show("one").unwrap(),
+        format!("{settings}iris\tmanual\nsodium\tautomatic\n")
+    );
 }
 
 #[test]
@@ -2473,6 +2491,13 @@ fn profile_roundtrip() {
             .unwrap()
             .version,
         "1.20.1"
+    );
+}
+
+#[test]
+fn profile_requires_fabric_field() {
+    assert!(
+        serde_json::from_str::<ProfileData>(r#"{"version":"1.20.1","username":"Alex"}"#).is_err()
     );
 }
 #[test]

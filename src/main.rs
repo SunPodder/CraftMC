@@ -247,7 +247,7 @@ enum Profile {
         #[arg(value_name = "NAME", help = "Existing profile to select")]
         name: String,
     },
-    #[command(about = "Show a profile's version, username, and enabled components")]
+    #[command(about = "Show profile settings and installed Modrinth projects")]
     Show {
         #[arg(
             value_name = "NAME",
@@ -444,28 +444,11 @@ fn main() -> Result<()> {
             }
             Profile::Show { name } => {
                 let name = active_profile(name)?;
-                println!("{}", serde_json::to_string_pretty(&load(&name)?)?);
-                graph()?.transaction(|tx| {
-                    let roots = tx.roots()?;
-                    for project in managed_projects_on(tx.transaction, &name)? {
-                        let manual = roots
-                            .iter()
-                            .any(|r| r.root == project_root(&name, &project.id) && r.manual);
-                        println!(
-                            "{}\t{}",
-                            project.slug,
-                            if manual { "manual" } else { "automatic" }
-                        );
-                    }
-                    Ok(())
-                })?;
+                print!("{}", profile_show(&name)?);
             }
             Profile::SetVersion { name, version } => {
                 let name = active_profile(name)?;
                 let mut p = load(&name)?;
-                if p.version != version {
-                    clear_removed_legacy_iris(&name, &mut p)?;
-                }
                 {
                     let mut progress =
                         InstallProgress::with_title("Checking Minecraft version", &version)?;
@@ -518,7 +501,6 @@ fn main() -> Result<()> {
                 match action {
                     Toggle::On => enable_fabric(&c, &mut p)?,
                     Toggle::Off => {
-                        clear_removed_legacy_iris(&name, &mut p)?;
                         if managed_projects(&name)?.iter().any(|p| p.category == "mod") {
                             bail!("remove managed mods before disabling Fabric")
                         }

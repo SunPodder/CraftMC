@@ -4,12 +4,7 @@ use super::*;
 pub(super) struct ProfileData {
     pub(super) version: String,
     pub(super) username: String,
-    #[serde(default)]
     pub(super) fabric: bool,
-    #[serde(default)]
-    pub(super) iris: bool,
-    #[serde(default)]
-    pub(super) managed_iris: Option<String>,
 }
 
 pub(super) fn create(
@@ -168,31 +163,27 @@ pub(super) fn save(name: &str, p: &ProfileData) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn clear_removed_legacy_iris(name: &str, profile: &mut ProfileData) -> Result<()> {
-    if !profile.iris && profile.managed_iris.is_none() {
-        return Ok(());
-    }
-    let file = profile.managed_iris.as_deref().context(
-        "legacy Iris is enabled but its filename is unknown; inspect the profile's mods directory and remove Iris",
-    )?;
-    if file.is_empty()
-        || Path::new(file).file_name().and_then(|s| s.to_str()) != Some(file)
-        || file.contains('\\')
-    {
-        bail!("invalid legacy Iris filename in profile configuration; inspect the mods directory")
-    }
-    let path = profile_path(name)?.join("game/mods").join(file);
-    match fs::symlink_metadata(&path) {
-        Ok(_) => bail!(
-            "legacy Iris file {} must be removed manually before changing Minecraft version or disabling Fabric; you can then add Iris again with `craftmc add iris`",
-            path.display()
-        ),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-        Err(e) => return Err(e.into()),
-    }
-    profile.iris = false;
-    profile.managed_iris = None;
-    Ok(())
+pub(super) fn profile_show(name: &str) -> Result<String> {
+    let profile = load(name)?;
+    let mut output = serde_json::to_string_pretty(&profile)?;
+    output.push('\n');
+    graph()?.transaction(|tx| {
+        use std::fmt::Write as _;
+        let roots = tx.roots()?;
+        for project in managed_projects_on(tx.transaction, name)? {
+            let manual = roots
+                .iter()
+                .any(|r| r.root == project_root(name, &project.id) && r.manual);
+            writeln!(
+                output,
+                "{}\t{}",
+                project.slug,
+                if manual { "manual" } else { "automatic" }
+            )?;
+        }
+        Ok(())
+    })?;
+    Ok(output)
 }
 
 pub(super) fn active_profile(name: Option<String>) -> Result<String> {

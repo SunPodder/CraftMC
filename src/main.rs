@@ -51,7 +51,7 @@ fn help_styles() -> clap::builder::styling::Styles {
 
 #[derive(Parser)]
 #[command(
-    name = "icraftmc",
+    name = "craftmc",
     about = "Manage Minecraft versions, isolated profiles, and Modrinth projects",
     long_about = "Manage shared Minecraft version installations and isolated profiles. Launch a profile, not a bare version.",
     version,
@@ -103,7 +103,7 @@ enum Version {
     },
     #[command(
         about = "Install one Minecraft version and its shared required artifacts",
-        long_about = "Install one Minecraft version and its shared required artifacts. Set ICRAFTMC_DOWNLOAD_CONCURRENCY to a value from 1 to 128 to change the number of concurrent downloads (default: 16)."
+        long_about = "Install one Minecraft version and its shared required artifacts. Set CRAFTMC_DOWNLOAD_CONCURRENCY to a value from 1 to 128 to change the number of concurrent downloads (default: 16)."
     )]
     Install {
         #[arg(

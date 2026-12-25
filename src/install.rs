@@ -22,7 +22,7 @@ pub(super) fn download_concurrency(value: Option<&std::ffi::OsStr>) -> Result<us
         .to_str()
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|&n| (1..=MAX_DOWNLOAD_CONCURRENCY).contains(&n))
-        .context("ICRAFTMC_DOWNLOAD_CONCURRENCY must be an integer between 1 and 128")?;
+        .context("CRAFTMC_DOWNLOAD_CONCURRENCY must be an integer between 1 and 128")?;
     Ok(count)
 }
 
@@ -45,7 +45,7 @@ pub(super) fn install_version(c: &Client, id: &str, manual: bool) -> Result<()> 
         return Ok(());
     }
     let concurrency =
-        download_concurrency(std::env::var_os("ICRAFTMC_DOWNLOAD_CONCURRENCY").as_deref())?;
+        download_concurrency(std::env::var_os("CRAFTMC_DOWNLOAD_CONCURRENCY").as_deref())?;
     let mut progress = InstallProgress::new(id)?;
     progress.resolving("Fetching version manifest", Some(MANIFEST));
     let m = manifest(c)?;

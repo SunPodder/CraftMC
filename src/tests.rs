@@ -107,8 +107,8 @@ fn manifest_listing_marks_indexed_versions_without_changing_filters_or_order() {
 #[test]
 fn version_cli_nests_commands_and_validates_list_options() {
     for (args, expected_all) in [
-        (vec!["icraftmc", "version", "list"], false),
-        (vec!["icraftmc", "version", "list", "--all"], true),
+        (vec!["craftmc", "version", "list"], false),
+        (vec!["craftmc", "version", "list", "--all"], true),
     ] {
         match Cli::try_parse_from(args).unwrap().command {
             Top::Version {
@@ -119,7 +119,7 @@ fn version_cli_nests_commands_and_validates_list_options() {
     }
     assert!(
         Cli::try_parse_from([
-            "icraftmc",
+            "craftmc",
             "version",
             "list",
             "--installed",
@@ -130,24 +130,24 @@ fn version_cli_nests_commands_and_validates_list_options() {
         .is_ok()
     );
     for args in [
-        vec!["icraftmc", "version", "list", "--installed", "--all"],
-        vec!["icraftmc", "version", "list", "--installed", "--sort", "id"],
-        vec!["icraftmc", "version", "list", "--release-only"],
-        vec!["icraftmc", "list"],
-        vec!["icraftmc", "install", "1.0"],
-        vec!["icraftmc", "uninstall", "1.0"],
-        vec!["icraftmc", "versions"],
-        vec!["icraftmc", "version", "install"],
-        vec!["icraftmc", "version", "uninstall"],
+        vec!["craftmc", "version", "list", "--installed", "--all"],
+        vec!["craftmc", "version", "list", "--installed", "--sort", "id"],
+        vec!["craftmc", "version", "list", "--release-only"],
+        vec!["craftmc", "list"],
+        vec!["craftmc", "install", "1.0"],
+        vec!["craftmc", "uninstall", "1.0"],
+        vec!["craftmc", "versions"],
+        vec!["craftmc", "version", "install"],
+        vec!["craftmc", "version", "uninstall"],
     ] {
         assert!(Cli::try_parse_from(args).is_err());
     }
     assert!(matches!(
-        Cli::try_parse_from(["icraftmc", "version", "install", "1.0"]).unwrap().command,
+        Cli::try_parse_from(["craftmc", "version", "install", "1.0"]).unwrap().command,
         Top::Version { command: Version::Install { id } } if id == "1.0"
     ));
     assert!(matches!(
-        Cli::try_parse_from(["icraftmc", "version", "uninstall", "1.0"]).unwrap().command,
+        Cli::try_parse_from(["craftmc", "version", "uninstall", "1.0"]).unwrap().command,
         Top::Version { command: Version::Uninstall { id } } if id == "1.0"
     ));
 }
@@ -155,9 +155,9 @@ fn version_cli_nests_commands_and_validates_list_options() {
 #[test]
 fn project_cli_accepts_explicit_or_active_profile() {
     for args in [
-        vec!["icraftmc", "project", "add", "sodium", "iris"],
+        vec!["craftmc", "project", "add", "sodium", "iris"],
         vec![
-            "icraftmc",
+            "craftmc",
             "project",
             "add",
             "--profile",
@@ -185,9 +185,9 @@ fn project_cli_accepts_explicit_or_active_profile() {
         }
     }
     for args in [
-        vec!["icraftmc", "project", "remove", "sodium"],
+        vec!["craftmc", "project", "remove", "sodium"],
         vec![
-            "icraftmc",
+            "craftmc",
             "project",
             "remove",
             "sodium",
@@ -207,11 +207,11 @@ fn project_cli_accepts_explicit_or_active_profile() {
         }
     }
     for args in [
-        vec!["icraftmc", "project", "add"],
-        vec!["icraftmc", "project", "remove"],
-        vec!["icraftmc", "project", "add", "--profile"],
-        vec!["icraftmc", "add", "sodium"],
-        vec!["icraftmc", "rm", "sodium"],
+        vec!["craftmc", "project", "add"],
+        vec!["craftmc", "project", "remove"],
+        vec!["craftmc", "project", "add", "--profile"],
+        vec!["craftmc", "add", "sodium"],
+        vec!["craftmc", "rm", "sodium"],
     ] {
         assert!(Cli::try_parse_from(args).is_err());
     }
@@ -220,7 +220,7 @@ fn project_cli_accepts_explicit_or_active_profile() {
 #[test]
 fn fabric_cli_accepts_on_off_and_optional_profile() {
     for (action, profile) in [("on", None), ("off", Some("creative"))] {
-        let mut args = vec!["icraftmc", "profile", "fabric"];
+        let mut args = vec!["craftmc", "profile", "fabric"];
         if let Some(name) = profile {
             args.push(name);
         }
@@ -243,7 +243,7 @@ fn fabric_cli_accepts_on_off_and_optional_profile() {
         }
     }
     for action in ["enable", "disable", "invalid"] {
-        assert!(Cli::try_parse_from(["icraftmc", "profile", "fabric", action]).is_err());
+        assert!(Cli::try_parse_from(["craftmc", "profile", "fabric", action]).is_err());
     }
 }
 
@@ -251,7 +251,7 @@ fn fabric_cli_accepts_on_off_and_optional_profile() {
 fn java_cli_accepts_major_versions_and_rejects_invalid_commands() {
     for (verb, expected) in [("install", 21), ("uninstall", 17)] {
         let major = expected.to_string();
-        let cli = Cli::try_parse_from(["icraftmc", "java", verb, &major]).unwrap();
+        let cli = Cli::try_parse_from(["craftmc", "java", verb, &major]).unwrap();
         match cli.command {
             Top::Java {
                 command: Java::Install { major },
@@ -263,7 +263,7 @@ fn java_cli_accepts_major_versions_and_rejects_invalid_commands() {
         }
     }
     assert!(matches!(
-        Cli::try_parse_from(["icraftmc", "java", "list"])
+        Cli::try_parse_from(["craftmc", "java", "list"])
             .unwrap()
             .command,
         Top::Java {
@@ -271,10 +271,10 @@ fn java_cli_accepts_major_versions_and_rejects_invalid_commands() {
         }
     ));
     for args in [
-        vec!["icraftmc", "java"],
-        vec!["icraftmc", "java", "install"],
-        vec!["icraftmc", "java", "install", "latest"],
-        vec!["icraftmc", "java", "uninstall", "-1"],
+        vec!["craftmc", "java"],
+        vec!["craftmc", "java", "install"],
+        vec!["craftmc", "java", "install", "latest"],
+        vec!["craftmc", "java", "uninstall", "-1"],
     ] {
         assert!(Cli::try_parse_from(args).is_err());
     }
@@ -322,7 +322,7 @@ fn profile_creation_rejects_case_only_duplicate_before_install() {
 fn profile_create_cli_accepts_positional_version_and_username_options() {
     for (option, fabric) in [("--username", false), ("-u", true)] {
         let mut args = vec![
-            "icraftmc", "profile", "create", "survival", "1.0", option, "Alex",
+            "craftmc", "profile", "create", "survival", "1.0", option, "Alex",
         ];
         if fabric {
             args.push("--fabric");
@@ -348,7 +348,7 @@ fn profile_create_cli_accepts_positional_version_and_username_options() {
     }
     assert!(
         Cli::try_parse_from([
-            "icraftmc",
+            "craftmc",
             "profile",
             "create",
             "survival",
@@ -357,10 +357,10 @@ fn profile_create_cli_accepts_positional_version_and_username_options() {
         ])
         .is_err()
     );
-    assert!(Cli::try_parse_from(["icraftmc", "profile", "create", "survival", "1.0"]).is_err());
+    assert!(Cli::try_parse_from(["craftmc", "profile", "create", "survival", "1.0"]).is_err());
     assert!(
         Cli::try_parse_from([
-            "icraftmc",
+            "craftmc",
             "profile",
             "create",
             "survival",
@@ -574,8 +574,8 @@ impl Home {
         fs::create_dir_all(&dir).unwrap();
         let previous = std::env::var_os("HOME");
         let previous_data_home = std::env::var_os("XDG_DATA_HOME");
-        let previous_test_home = std::env::var_os("ICRAFTMC_TEST_HOME");
-        let previous_test_data = std::env::var_os("ICRAFTMC_TEST_DATA_DIR");
+        let previous_test_home = std::env::var_os("CRAFTMC_TEST_HOME");
+        let previous_test_data = std::env::var_os("CRAFTMC_TEST_DATA_DIR");
         #[cfg(unix)]
         let previous_path = {
             use std::os::unix::fs::PermissionsExt;
@@ -590,16 +590,16 @@ impl Home {
         };
         #[cfg(windows)]
         let previous_system_java = {
-            let previous = std::env::var_os("ICRAFTMC_TEST_SYSTEM_JAVA_MAJOR");
-            unsafe { std::env::set_var("ICRAFTMC_TEST_SYSTEM_JAVA_MAJOR", "21") };
+            let previous = std::env::var_os("CRAFTMC_TEST_SYSTEM_JAVA_MAJOR");
+            unsafe { std::env::set_var("CRAFTMC_TEST_SYSTEM_JAVA_MAJOR", "21") };
             previous
         };
         // The test-only lock serializes all environment-mutating fixture tests.
         unsafe {
             std::env::set_var("HOME", &dir);
             std::env::set_var("XDG_DATA_HOME", dir.join("data"));
-            std::env::set_var("ICRAFTMC_TEST_HOME", &dir);
-            std::env::set_var("ICRAFTMC_TEST_DATA_DIR", dir.join("data"));
+            std::env::set_var("CRAFTMC_TEST_HOME", &dir);
+            std::env::set_var("CRAFTMC_TEST_DATA_DIR", dir.join("data"));
         }
         Self {
             _lock: lock,
@@ -628,8 +628,8 @@ impl Drop for Home {
             unsafe { std::env::remove_var("XDG_DATA_HOME") };
         }
         for (key, value) in [
-            ("ICRAFTMC_TEST_HOME", self.previous_test_home.take()),
-            ("ICRAFTMC_TEST_DATA_DIR", self.previous_test_data.take()),
+            ("CRAFTMC_TEST_HOME", self.previous_test_home.take()),
+            ("CRAFTMC_TEST_DATA_DIR", self.previous_test_data.take()),
         ] {
             unsafe {
                 if let Some(value) = value {
@@ -650,9 +650,9 @@ impl Drop for Home {
         #[cfg(windows)]
         unsafe {
             if let Some(value) = self.previous_system_java.take() {
-                std::env::set_var("ICRAFTMC_TEST_SYSTEM_JAVA_MAJOR", value);
+                std::env::set_var("CRAFTMC_TEST_SYSTEM_JAVA_MAJOR", value);
             } else {
-                std::env::remove_var("ICRAFTMC_TEST_SYSTEM_JAVA_MAJOR");
+                std::env::remove_var("CRAFTMC_TEST_SYSTEM_JAVA_MAJOR");
             }
         }
         let _ = fs::remove_dir_all(&self.dir);
@@ -663,16 +663,16 @@ impl Drop for Home {
 #[test]
 fn database_uses_persistent_user_data_directory() {
     let home = Home::new();
-    unsafe { std::env::remove_var("ICRAFTMC_TEST_DATA_DIR") };
+    unsafe { std::env::remove_var("CRAFTMC_TEST_DATA_DIR") };
     let custom = home.dir.join("custom-data");
     unsafe { std::env::set_var("XDG_DATA_HOME", &custom) };
     drop(graph().unwrap());
-    assert!(custom.join("icraftmc/index.sqlite").exists());
+    assert!(custom.join("craftmc/index.sqlite").exists());
     assert!(!root().unwrap().join("index.sqlite").exists());
 
     unsafe { std::env::remove_var("XDG_DATA_HOME") };
     drop(graph().unwrap());
-    assert!(home.dir.join(".local/share/icraftmc/index.sqlite").exists());
+    assert!(home.dir.join(".local/share/craftmc/index.sqlite").exists());
 }
 
 struct Fixture {
@@ -830,7 +830,7 @@ fn minecraft_install_prefers_suitable_system_java_and_tracks_automatic_fallback(
         #[cfg(windows)]
         unsafe {
             std::env::set_var(
-                "ICRAFTMC_TEST_SYSTEM_JAVA_MAJOR",
+                "CRAFTMC_TEST_SYSTEM_JAVA_MAJOR",
                 system_major.map_or_else(|| "missing".to_owned(), |v| v.to_string()),
             );
         }
@@ -1707,8 +1707,8 @@ fn component_metadata_shows_activity_while_server_withholds_response() {
 #[test]
 fn install_downloads_artifacts_concurrently() {
     let _home = Home::new();
-    let old = std::env::var_os("ICRAFTMC_DOWNLOAD_CONCURRENCY");
-    unsafe { std::env::set_var("ICRAFTMC_DOWNLOAD_CONCURRENCY", "2") };
+    let old = std::env::var_os("CRAFTMC_DOWNLOAD_CONCURRENCY");
+    unsafe { std::env::set_var("CRAFTMC_DOWNLOAD_CONCURRENCY", "2") };
     let jar = b"client";
     let library = b"library";
     let metadata = serde_json::to_vec(&serde_json::json!({
@@ -1777,8 +1777,8 @@ fn install_downloads_artifacts_concurrently() {
     });
     let result = install(&client, "1.0");
     match old {
-        Some(value) => unsafe { std::env::set_var("ICRAFTMC_DOWNLOAD_CONCURRENCY", value) },
-        None => unsafe { std::env::remove_var("ICRAFTMC_DOWNLOAD_CONCURRENCY") },
+        Some(value) => unsafe { std::env::set_var("CRAFTMC_DOWNLOAD_CONCURRENCY", value) },
+        None => unsafe { std::env::remove_var("CRAFTMC_DOWNLOAD_CONCURRENCY") },
     }
     assert_eq!(server.join().unwrap(), 2, "artifact requests must overlap");
     result.unwrap();

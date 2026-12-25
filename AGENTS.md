@@ -2,12 +2,12 @@
 
 ## Project shape
 
-`icraftmc` is a Rust CLI launcher. The current implementation is in `src/main.rs`; package dependencies and test commands are in `Cargo.toml`. Read `docs/ARCHITECTURE.md` before changing storage, installation, profiles, or launch behavior.
+`craftmc` is a Rust CLI launcher. The current implementation is in `src/main.rs`; package dependencies and test commands are in `Cargo.toml`. Read `docs/ARCHITECTURE.md` before changing storage, installation, profiles, or launch behavior.
 
 ## Command changes
 
 - Every new or changed command and argument must have a useful Clap `about`/`help` entry, meaningful value names, and updated examples or architecture docs when behavior changes.
-- Keep generated help colored; preserve `icraftmc help` and nested `icraftmc help <COMMAND>` behavior.
+- Keep generated help colored; preserve `craftmc help` and nested `craftmc help <COMMAND>` behavior.
 - Commands must preserve the shared-store/profile-isolation boundary. Do not add a bare-version launch path.
 - Do not add online account authentication or bundle/download Java unless explicitly requested.
 

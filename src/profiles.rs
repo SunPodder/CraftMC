@@ -184,7 +184,7 @@ pub(super) fn clear_removed_legacy_iris(name: &str, profile: &mut ProfileData) -
     let path = profile_path(name)?.join("game/mods").join(file);
     match fs::symlink_metadata(&path) {
         Ok(_) => bail!(
-            "legacy Iris file {} must be removed manually before changing Minecraft version or disabling Fabric; you can then add Iris again with `icraftmc add iris`",
+            "legacy Iris file {} must be removed manually before changing Minecraft version or disabling Fabric; you can then add Iris again with `craftmc add iris`",
             path.display()
         ),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
@@ -199,7 +199,7 @@ pub(super) fn active_profile(name: Option<String>) -> Result<String> {
     let name = match name {
         Some(name) => name,
         None => selected_profile()?
-            .context("no active profile; select one with `icraftmc profile use NAME`")?,
+            .context("no active profile; select one with `craftmc profile use NAME`")?,
     };
     load(&name)?;
     Ok(name)

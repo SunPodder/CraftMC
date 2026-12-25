@@ -237,6 +237,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "craftmc"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "console",
+ "dirs",
+ "flate2",
+ "hex",
+ "indicatif",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "tar",
+ "zip",
+]
+
+[[package]]
 name = "crc32fast"
 version = "1.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -677,27 +698,6 @@ dependencies = [
  "tower-service",
  "tracing",
  "windows-registry",
-]
-
-[[package]]
-name = "icraftmc"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "console",
- "dirs",
- "flate2",
- "hex",
- "indicatif",
- "reqwest",
- "rusqlite",
- "serde",
- "serde_json",
- "sha1",
- "sha2",
- "tar",
- "zip",
 ]
 
 [[package]]

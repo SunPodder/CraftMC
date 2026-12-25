@@ -38,7 +38,7 @@ pub(super) fn parse_java_version(text: &str) -> Option<u32> {
 
 pub(super) fn system_java(required: u32) -> Option<PathBuf> {
     #[cfg(all(test, windows))]
-    if let Some(major) = std::env::var_os("ICRAFTMC_TEST_SYSTEM_JAVA_MAJOR") {
+    if let Some(major) = std::env::var_os("CRAFTMC_TEST_SYSTEM_JAVA_MAJOR") {
         return (major.to_string_lossy().parse::<u32>().ok()? >= required)
             .then(|| PathBuf::from("fixture-java"));
     }

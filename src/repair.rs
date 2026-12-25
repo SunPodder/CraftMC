@@ -14,7 +14,7 @@ struct Artifact {
 
 pub(super) fn repair(c: &Client) -> Result<()> {
     let concurrency =
-        download_concurrency(std::env::var_os("ICRAFTMC_DOWNLOAD_CONCURRENCY").as_deref())?;
+        download_concurrency(std::env::var_os("CRAFTMC_DOWNLOAD_CONCURRENCY").as_deref())?;
     let db = graph()?;
     let mut statement = db.connection.prepare(
         "SELECT nodes.key, nodes.path, asset_sources.url, asset_sources.sha1, asset_sources.size

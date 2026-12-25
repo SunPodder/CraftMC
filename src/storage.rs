@@ -2,21 +2,21 @@ use super::*;
 
 pub(super) fn root() -> Result<PathBuf> {
     #[cfg(test)]
-    if let Some(home) = std::env::var_os("ICRAFTMC_TEST_HOME") {
-        return Ok(PathBuf::from(home).join(".icraftmc"));
+    if let Some(home) = std::env::var_os("CRAFTMC_TEST_HOME") {
+        return Ok(PathBuf::from(home).join(".craftmc"));
     }
     Ok(dirs::home_dir()
         .context("cannot resolve home directory")?
-        .join(".icraftmc"))
+        .join(".craftmc"))
 }
 pub(super) fn database_path() -> Result<PathBuf> {
     #[cfg(test)]
-    if let Some(data) = std::env::var_os("ICRAFTMC_TEST_DATA_DIR") {
-        return Ok(PathBuf::from(data).join("icraftmc").join("index.sqlite"));
+    if let Some(data) = std::env::var_os("CRAFTMC_TEST_DATA_DIR") {
+        return Ok(PathBuf::from(data).join("craftmc").join("index.sqlite"));
     }
     Ok(dirs::data_dir()
         .context("cannot resolve user data directory")?
-        .join("icraftmc")
+        .join("craftmc")
         .join("index.sqlite"))
 }
 pub(super) fn profile_path(name: &str) -> Result<PathBuf> {

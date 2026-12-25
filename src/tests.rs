@@ -43,16 +43,16 @@ fn installed_list_uses_index_offline_and_applies_query_and_limit() {
     assert_eq!(
         list(None, None),
         vec![
-            ("Alpha".into(), "manual".into()),
-            ("beta".into(), "automatic".into()),
-            ("gamma".into(), "manual".into()),
+            ("Alpha".into(), "manual".into(), true),
+            ("beta".into(), "automatic".into(), true),
+            ("gamma".into(), "manual".into(), true),
         ]
     );
     assert_eq!(
         list(Some("A"), Some(2)),
         vec![
-            ("Alpha".into(), "manual".into()),
-            ("beta".into(), "automatic".into())
+            ("Alpha".into(), "manual".into(), true),
+            ("beta".into(), "automatic".into(), true)
         ]
     );
     assert!(list(None, Some(0)).is_empty());
@@ -60,11 +60,191 @@ fn installed_list_uses_index_offline_and_applies_query_and_limit() {
 }
 
 #[test]
-fn installed_list_cli_rejects_manifest_only_options_and_old_command() {
-    assert!(Cli::try_parse_from(["icraftmc", "list", "--installed", "A", "--limit", "2"]).is_ok());
-    assert!(Cli::try_parse_from(["icraftmc", "list", "--installed", "--release-only"]).is_err());
-    assert!(Cli::try_parse_from(["icraftmc", "list", "--installed", "--sort", "id"]).is_err());
-    assert!(Cli::try_parse_from(["icraftmc", "versions"]).is_err());
+fn manifest_listing_marks_indexed_versions_without_changing_filters_or_order() {
+    let _home = Home::new();
+    graph()
+        .unwrap()
+        .transaction(|tx| {
+            tx.upsert_node(&version_key("1.0"), None)?;
+            tx.upsert_node(&version_key("snapshot"), None)?;
+            tx.set_root("profile:a:version", &version_key("1.0"), false)?;
+            tx.set_root("manual:version:snapshot", &version_key("snapshot"), true)?;
+            Ok(())
+        })
+        .unwrap();
+    let manifest = serde_json::json!({"versions": [
+        {"id":"1.0", "type":"release", "releaseTime":"2024", "url":"https://example.com/1"},
+        {"id":"2.0", "type":"release", "releaseTime":"2025", "url":"https://example.com/2"},
+        {"id":"snapshot", "type":"snapshot", "releaseTime":"2026", "url":"https://example.com/3"}
+    ]});
+    let server = Fixture::new(HashMap::from([(
+        "/mc/game/version_manifest_v2.json".into(),
+        serde_json::to_vec(&manifest).unwrap(),
+    )]));
+    let client = Client::test(server.base.clone());
+    assert_eq!(
+        list_versions(&client, false, None, false, VersionSort::Newest, None).unwrap(),
+        vec![
+            ("snapshot".into(), "snapshot".into(), true),
+            ("2.0".into(), "release".into(), false),
+            ("1.0".into(), "release".into(), true),
+        ]
+    );
+    assert_eq!(
+        list_versions(
+            &client,
+            false,
+            Some(".0".into()),
+            true,
+            VersionSort::Id,
+            Some(1)
+        )
+        .unwrap(),
+        vec![("1.0".into(), "release".into(), true)]
+    );
+}
+
+#[test]
+fn version_cli_nests_commands_and_validates_list_options() {
+    for (args, expected_all) in [
+        (vec!["icraftmc", "version", "list"], false),
+        (vec!["icraftmc", "version", "list", "--all"], true),
+    ] {
+        match Cli::try_parse_from(args).unwrap().command {
+            Top::Version {
+                command: Version::List { all, .. },
+            } => assert_eq!(all, expected_all),
+            _ => panic!("expected version list"),
+        }
+    }
+    assert!(
+        Cli::try_parse_from([
+            "icraftmc",
+            "version",
+            "list",
+            "--installed",
+            "A",
+            "--limit",
+            "2"
+        ])
+        .is_ok()
+    );
+    for args in [
+        vec!["icraftmc", "version", "list", "--installed", "--all"],
+        vec!["icraftmc", "version", "list", "--installed", "--sort", "id"],
+        vec!["icraftmc", "version", "list", "--release-only"],
+        vec!["icraftmc", "list"],
+        vec!["icraftmc", "install", "1.0"],
+        vec!["icraftmc", "uninstall", "1.0"],
+        vec!["icraftmc", "versions"],
+        vec!["icraftmc", "version", "install"],
+        vec!["icraftmc", "version", "uninstall"],
+    ] {
+        assert!(Cli::try_parse_from(args).is_err());
+    }
+    assert!(matches!(
+        Cli::try_parse_from(["icraftmc", "version", "install", "1.0"]).unwrap().command,
+        Top::Version { command: Version::Install { id } } if id == "1.0"
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["icraftmc", "version", "uninstall", "1.0"]).unwrap().command,
+        Top::Version { command: Version::Uninstall { id } } if id == "1.0"
+    ));
+}
+
+#[test]
+fn project_cli_accepts_explicit_or_active_profile() {
+    for args in [
+        vec!["icraftmc", "project", "add", "sodium", "iris"],
+        vec![
+            "icraftmc",
+            "project",
+            "add",
+            "--profile",
+            "creative",
+            "--optional",
+            "sodium",
+            "iris",
+        ],
+    ] {
+        let explicit = args.contains(&"--profile");
+        match Cli::try_parse_from(args).unwrap().command {
+            Top::Project {
+                command:
+                    Project::Add {
+                        projects,
+                        optional,
+                        profile,
+                    },
+            } => {
+                assert_eq!(projects, ["sodium", "iris"]);
+                assert_eq!(optional, explicit);
+                assert_eq!(profile.as_deref(), explicit.then_some("creative"));
+            }
+            _ => panic!("expected project add"),
+        }
+    }
+    for args in [
+        vec!["icraftmc", "project", "remove", "sodium"],
+        vec![
+            "icraftmc",
+            "project",
+            "remove",
+            "sodium",
+            "--profile",
+            "creative",
+        ],
+    ] {
+        let explicit = args.contains(&"--profile");
+        match Cli::try_parse_from(args).unwrap().command {
+            Top::Project {
+                command: Project::Remove { projects, profile },
+            } => {
+                assert_eq!(projects, ["sodium"]);
+                assert_eq!(profile.as_deref(), explicit.then_some("creative"));
+            }
+            _ => panic!("expected project remove"),
+        }
+    }
+    for args in [
+        vec!["icraftmc", "project", "add"],
+        vec!["icraftmc", "project", "remove"],
+        vec!["icraftmc", "project", "add", "--profile"],
+        vec!["icraftmc", "add", "sodium"],
+        vec!["icraftmc", "rm", "sodium"],
+    ] {
+        assert!(Cli::try_parse_from(args).is_err());
+    }
+}
+
+#[test]
+fn fabric_cli_accepts_on_off_and_optional_profile() {
+    for (action, profile) in [("on", None), ("off", Some("creative"))] {
+        let mut args = vec!["icraftmc", "profile", "fabric"];
+        if let Some(name) = profile {
+            args.push(name);
+        }
+        args.push(action);
+        match Cli::try_parse_from(args).unwrap().command {
+            Top::Profile {
+                command:
+                    Profile::Fabric {
+                        name,
+                        action: toggle,
+                    },
+            } => {
+                assert_eq!(name.as_deref(), profile);
+                assert!(matches!(
+                    (action, toggle),
+                    ("on", Toggle::On) | ("off", Toggle::Off)
+                ));
+            }
+            _ => panic!("expected profile fabric"),
+        }
+    }
+    for action in ["enable", "disable", "invalid"] {
+        assert!(Cli::try_parse_from(["icraftmc", "profile", "fabric", action]).is_err());
+    }
 }
 
 #[test]

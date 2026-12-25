@@ -22,6 +22,7 @@ mod progress;
 mod projects;
 mod repair;
 mod storage;
+mod version_grid;
 
 use fabric::*;
 use graph::*;
@@ -51,6 +52,8 @@ fn help_styles() -> clap::builder::styling::Styles {
 #[derive(Parser)]
 #[command(
     name = "icraftmc",
+    about = "Manage Minecraft versions, isolated profiles, and Modrinth projects",
+    long_about = "Manage shared Minecraft version installations and isolated profiles. Launch a profile, not a bare version.",
     version,
     color = clap::ColorChoice::Always,
     styles = help_styles()
@@ -67,8 +70,11 @@ enum VersionSort {
     Id,
 }
 #[derive(Subcommand)]
-enum Top {
-    #[command(about = "List available or installed Minecraft versions")]
+enum Version {
+    #[command(
+        about = "List available Minecraft releases or indexed installed versions",
+        long_about = "List available Minecraft releases or indexed installed versions. Installed versions are highlighted in green."
+    )]
     List {
         #[arg(
             long,
@@ -83,9 +89,9 @@ enum Top {
         #[arg(
             long,
             conflicts_with = "installed",
-            help = "Show releases only; otherwise include snapshots and other types"
+            help = "Include snapshots and other non-release versions"
         )]
-        release_only: bool,
+        all: bool,
         #[arg(long, value_enum, default_value_t = VersionSort::Newest, conflicts_with = "installed", help = "Sort manifest results by release date or version ID")]
         sort: VersionSort,
         #[arg(
@@ -100,19 +106,33 @@ enum Top {
         long_about = "Install one Minecraft version and its shared required artifacts. Set ICRAFTMC_DOWNLOAD_CONCURRENCY to a value from 1 to 128 to change the number of concurrent downloads (default: 16)."
     )]
     Install {
-        #[arg(value_name = "VERSION_ID", help = "Exact version ID from `list`")]
+        #[arg(
+            value_name = "VERSION_ID",
+            help = "Exact version ID from `version list`"
+        )]
         id: String,
+    },
+    #[command(about = "Remove a manual version installation and unreferenced shared artifacts")]
+    Uninstall {
+        #[arg(
+            value_name = "VERSION_ID",
+            help = "Manually installed Minecraft version ID"
+        )]
+        id: String,
+    },
+}
+#[derive(Subcommand)]
+enum Top {
+    #[command(about = "List, install, or uninstall Minecraft versions")]
+    Version {
+        #[command(subcommand)]
+        command: Version,
     },
     #[command(
         about = "Scan and repair installed game files and profiles",
         long_about = "Scan all indexed installations for missing or damaged files, redownload artifacts from their recorded sources, and restore managed profile files. User-owned files are not restored."
     )]
     Repair,
-    #[command(about = "Remove a manual version installation and unreferenced shared artifacts")]
-    Uninstall {
-        #[arg(value_name = "VERSION_ID")]
-        id: String,
-    },
     #[command(about = "Install, list, or uninstall managed Java runtimes")]
     Java {
         #[command(subcommand)]
@@ -123,27 +143,10 @@ enum Top {
         #[command(subcommand)]
         command: Profile,
     },
-    #[command(
-        about = "Add compatible Modrinth projects and their required dependencies to the active profile"
-    )]
-    Add {
-        #[arg(
-            required = true,
-            value_name = "PROJECT",
-            help = "Modrinth project slug or ID"
-        )]
-        projects: Vec<String>,
-        #[arg(long, help = "Also install optional dependencies recursively")]
-        optional: bool,
-    },
-    #[command(about = "Remove managed Modrinth projects from the active profile")]
-    Rm {
-        #[arg(
-            required = true,
-            value_name = "PROJECT",
-            help = "Previously added project slug or ID"
-        )]
-        projects: Vec<String>,
+    #[command(about = "Add or remove Modrinth projects in a profile")]
+    Project {
+        #[command(subcommand)]
+        command: Project,
     },
     #[command(about = "Launch a profile using its offline username")]
     Launch {
@@ -158,6 +161,41 @@ enum Top {
             help = "Override the profile offline username for this launch"
         )]
         username: Option<String>,
+    },
+}
+#[derive(Subcommand)]
+enum Project {
+    #[command(about = "Add compatible Modrinth projects and required dependencies to a profile")]
+    Add {
+        #[arg(
+            required = true,
+            value_name = "PROJECT",
+            help = "Modrinth project slug or ID"
+        )]
+        projects: Vec<String>,
+        #[arg(long, help = "Also install optional dependencies recursively")]
+        optional: bool,
+        #[arg(
+            long,
+            value_name = "NAME",
+            help = "Profile name; defaults to the active profile"
+        )]
+        profile: Option<String>,
+    },
+    #[command(about = "Remove managed Modrinth projects from a profile")]
+    Remove {
+        #[arg(
+            required = true,
+            value_name = "PROJECT",
+            help = "Previously added project slug or ID"
+        )]
+        projects: Vec<String>,
+        #[arg(
+            long,
+            value_name = "NAME",
+            help = "Profile name; defaults to the active profile"
+        )]
+        profile: Option<String>,
     },
 }
 #[derive(Subcommand)]
@@ -251,14 +289,14 @@ enum Profile {
             help = "Profile name; defaults to the active profile"
         )]
         name: Option<String>,
-        #[arg(help = "enable selects/caches a compatible stable loader; disable selects vanilla")]
+        #[arg(help = "on selects/caches a compatible stable loader; off selects vanilla")]
         action: Toggle,
     },
 }
 #[derive(clap::ValueEnum, Clone)]
 enum Toggle {
-    Enable,
-    Disable,
+    On,
+    Off,
 }
 fn list_versions(
     c: &Client,
@@ -267,7 +305,7 @@ fn list_versions(
     release_only: bool,
     sort: VersionSort,
     limit: Option<usize>,
-) -> Result<Vec<(String, String)>> {
+) -> Result<Vec<(String, String, bool)>> {
     let query = query.map(|q| q.to_lowercase());
     let matches = |id: &str| query.as_ref().is_none_or(|q| id.to_lowercase().contains(q));
     let limit = limit.unwrap_or(usize::MAX);
@@ -284,7 +322,7 @@ fn list_versions(
             Ok(versions
                 .into_iter()
                 .take(limit)
-                .map(|(id, manual)| (id, if manual { "manual" } else { "automatic" }.into()))
+                .map(|(id, manual)| (id, if manual { "manual" } else { "automatic" }.into(), true))
                 .collect())
         });
     }
@@ -302,57 +340,64 @@ fn list_versions(
         VersionSort::Oldest => versions.sort_by(|a, b| a.release_time.cmp(&b.release_time)),
         VersionSort::Id => versions.sort_by(|a, b| a.id.cmp(&b.id)),
     }
-    Ok(versions
-        .into_iter()
-        .take(limit)
-        .map(|v| (v.id, v.kind))
-        .collect())
+    graph()?.transaction(|tx| {
+        versions
+            .into_iter()
+            .take(limit)
+            .map(|v| {
+                let installed = tx.contains_node(&version_key(&v.id))?;
+                Ok((v.id, v.kind, installed))
+            })
+            .collect()
+    })
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let c = Client::new();
     match cli.command {
-        Top::List {
-            installed,
-            query,
-            release_only,
-            sort,
-            limit,
-        } => {
-            for (id, kind) in list_versions(&c, installed, query, release_only, sort, limit)? {
-                println!("{id}\t{kind}");
+        Top::Version { command } => match command {
+            Version::List {
+                installed,
+                query,
+                all,
+                sort,
+                limit,
+            } => {
+                version_grid::print_version_grid(&list_versions(
+                    &c, installed, query, !all, sort, limit,
+                )?);
             }
-        }
-        Top::Install { id } => {
-            install(&c, &id)?;
-            println!("Installed {id}")
-        }
+            Version::Install { id } => {
+                install(&c, &id)?;
+                println!("Installed {id}")
+            }
+            Version::Uninstall { id } => {
+                if id.is_empty()
+                    || !id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+                    || id.contains("..")
+                {
+                    bail!("invalid Minecraft version ID")
+                }
+                if !installed(&id)? {
+                    bail!("version {id} is not installed")
+                }
+                graph()?.transaction(|tx| {
+                    let root = format!("manual:version:{id}");
+                    if !tx.roots()?.iter().any(|r| r.root == root) {
+                        bail!("version {id} is not manually installed");
+                    }
+                    tx.remove_root(&root)?;
+                    collect_orphans(tx)
+                })?;
+                println!("Uninstalled {id}")
+            }
+        },
         Top::Repair => {
             repair(&c)?;
             println!("Repair complete");
-        }
-        Top::Uninstall { id } => {
-            if id.is_empty()
-                || !id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
-                || id.contains("..")
-            {
-                bail!("invalid Minecraft version ID")
-            }
-            if !installed(&id)? {
-                bail!("version {id} is not installed")
-            }
-            graph()?.transaction(|tx| {
-                let root = format!("manual:version:{id}");
-                if !tx.roots()?.iter().any(|r| r.root == root) {
-                    bail!("version {id} is not manually installed");
-                }
-                tx.remove_root(&root)?;
-                collect_orphans(tx)
-            })?;
-            println!("Uninstalled {id}")
         }
         Top::Java { command } => match command {
             Java::Install { major } => {
@@ -471,8 +516,8 @@ fn main() -> Result<()> {
                 let name = active_profile(name)?;
                 let mut p = load(&name)?;
                 match action {
-                    Toggle::Enable => enable_fabric(&c, &mut p)?,
-                    Toggle::Disable => {
+                    Toggle::On => enable_fabric(&c, &mut p)?,
+                    Toggle::Off => {
                         clear_removed_legacy_iris(&name, &mut p)?;
                         if managed_projects(&name)?.iter().any(|p| p.category == "mod") {
                             bail!("remove managed mods before disabling Fabric")
@@ -484,18 +529,24 @@ fn main() -> Result<()> {
                 set_profile_roots(&name, &p)?;
             }
         },
-        Top::Add { projects, optional } => {
-            let name = active_profile(None)?;
-            for project in projects {
-                add_project(&c, &name, &project, optional)?;
+        Top::Project { command } => match command {
+            Project::Add {
+                projects,
+                optional,
+                profile,
+            } => {
+                let name = active_profile(profile)?;
+                for project in projects {
+                    add_project(&c, &name, &project, optional)?;
+                }
             }
-        }
-        Top::Rm { projects } => {
-            let name = active_profile(None)?;
-            for project in projects {
-                remove_project(&name, &project)?;
+            Project::Remove { projects, profile } => {
+                let name = active_profile(profile)?;
+                for project in projects {
+                    remove_project(&name, &project)?;
+                }
             }
-        }
+        },
         Top::Launch { name, username } => {
             let name = active_profile(name)?;
             std::process::exit(do_launch(&name, username.as_deref())?)

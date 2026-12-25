@@ -20,11 +20,11 @@ pub struct Root {
 }
 
 pub struct Database {
-    connection: Connection,
+    pub(crate) connection: Connection,
 }
 
 pub struct GraphTx<'a> {
-    transaction: &'a rusqlite::Transaction<'a>,
+    pub(crate) transaction: &'a rusqlite::Transaction<'a>,
 }
 
 impl Database {
@@ -34,6 +34,15 @@ impl Database {
         connection.busy_timeout(Duration::from_secs(30))?;
         connection.execute_batch(
             "PRAGMA foreign_keys = ON;
+             CREATE TABLE IF NOT EXISTS profiles (
+                 name TEXT PRIMARY KEY NOT NULL,
+                 data TEXT NOT NULL,
+                 projects TEXT NOT NULL DEFAULT '[]'
+             );
+             CREATE TABLE IF NOT EXISTS settings (
+                 key TEXT PRIMARY KEY NOT NULL,
+                 value TEXT NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS nodes (
                  key TEXT PRIMARY KEY NOT NULL,
                  path TEXT
@@ -44,6 +53,13 @@ impl Database {
                  PRIMARY KEY (node, dependency)
              );
              CREATE INDEX IF NOT EXISTS dependencies_by_target ON dependencies(dependency);
+             CREATE TABLE IF NOT EXISTS asset_sources (
+                 node TEXT NOT NULL REFERENCES nodes(key) ON DELETE CASCADE,
+                 url TEXT NOT NULL,
+                 sha1 TEXT,
+                 size INTEGER,
+                 PRIMARY KEY (node, url)
+             );
              CREATE TABLE IF NOT EXISTS roots (
                  root TEXT PRIMARY KEY NOT NULL,
                  node TEXT NOT NULL REFERENCES nodes(key) ON DELETE CASCADE,
@@ -77,6 +93,24 @@ impl GraphTx<'_> {
             "INSERT INTO nodes (key, path) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET path = excluded.path",
             params![key, path],
+        )?;
+        Ok(())
+    }
+
+    /// Record a downloadable file's original source and available integrity metadata.
+    pub fn set_asset_source(
+        &mut self,
+        key: &str,
+        url: &str,
+        sha1: Option<&str>,
+        size: Option<u64>,
+    ) -> Result<()> {
+        self.transaction.execute(
+            "INSERT INTO asset_sources (node, url, sha1, size) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(node, url) DO UPDATE SET
+                 sha1 = COALESCE(excluded.sha1, asset_sources.sha1),
+                 size = COALESCE(excluded.size, asset_sources.size)",
+            params![key, url, sha1, size],
         )?;
         Ok(())
     }
@@ -235,6 +269,49 @@ mod tests {
             );
             Ok(())
         })
+    }
+
+    #[test]
+    fn asset_sources_survive_transactions_and_follow_graph_cleanup() -> Result<()> {
+        let mut db = Database::open(Path::new(":memory:"))?;
+        db.transaction(|tx| {
+            tx.upsert_node("file", Some(Path::new("store/file")))?;
+            tx.set_asset_source("file", "https://example.test/file", Some("abc"), Some(42))?;
+            tx.set_asset_source("file", "https://example.test/file", None, None)?;
+            tx.set_asset_source("file", "https://mirror.test/file", Some("abc"), Some(42))?;
+            tx.set_root("root", "file", true)
+        })?;
+        let sources: Vec<(String, Option<String>, Option<u64>)> = {
+            let mut query = db
+                .connection
+                .prepare("SELECT url, sha1, size FROM asset_sources ORDER BY url")?;
+            let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        assert_eq!(
+            sources,
+            vec![
+                (
+                    "https://example.test/file".into(),
+                    Some("abc".into()),
+                    Some(42)
+                ),
+                (
+                    "https://mirror.test/file".into(),
+                    Some("abc".into()),
+                    Some(42)
+                ),
+            ]
+        );
+        db.transaction(|tx| {
+            tx.remove_root("root")?;
+            tx.remove_nodes(&["file".into()])
+        })?;
+        let count: u64 =
+            db.connection
+                .query_row("SELECT COUNT(*) FROM asset_sources", [], |row| row.get(0))?;
+        assert_eq!(count, 0);
+        Ok(())
     }
 
     #[test]

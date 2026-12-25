@@ -75,8 +75,44 @@ pub(super) fn download_with_progress(
     label: &str,
     progress: Option<&InstallProgress>,
 ) -> Result<()> {
-    let mut progress = progress.map(|progress| progress.begin(label, url, size));
-    if graph()?.transaction(|tx| tx.contains_node(&file_key(path)))? {
+    download_impl(c, url, path, sha, size, label, progress, false)
+}
+
+pub(super) fn repair_download(
+    c: &Client,
+    url: &str,
+    path: &Path,
+    sha: Option<&str>,
+    size: Option<u64>,
+    progress: &InstallProgress,
+) -> Result<()> {
+    download_impl(
+        c,
+        url,
+        path,
+        sha,
+        size,
+        &path.display().to_string(),
+        Some(progress),
+        true,
+    )
+}
+
+fn download_impl(
+    c: &Client,
+    url: &str,
+    path: &Path,
+    sha: Option<&str>,
+    size: Option<u64>,
+    label: &str,
+    progress: Option<&InstallProgress>,
+    force: bool,
+) -> Result<()> {
+    // Repair can try several sources for one planned file; leave its total unknown
+    // rather than counting each response as another planned artifact.
+    let progress_size = if force { Some(size.unwrap_or(0)) } else { size };
+    let mut progress = progress.map(|progress| progress.begin(label, url, progress_size));
+    if !force && graph()?.transaction(|tx| tx.contains_node(&file_key(path)))? {
         if let Some(progress) = progress.as_mut() {
             progress.cached(size.unwrap_or(0));
         }

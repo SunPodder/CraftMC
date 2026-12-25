@@ -300,6 +300,7 @@ fn download_progress_integrity_failure_removes_partial_and_stops_on_drop() {
 struct Home {
     _lock: std::sync::MutexGuard<'static, ()>,
     previous: Option<std::ffi::OsString>,
+    previous_data_home: Option<std::ffi::OsString>,
     dir: PathBuf,
 }
 impl Home {
@@ -315,11 +316,16 @@ impl Home {
         ));
         fs::create_dir_all(&dir).unwrap();
         let previous = std::env::var_os("HOME");
-        // The test-only lock serializes all HOME-mutating fixture tests.
-        unsafe { std::env::set_var("HOME", &dir) };
+        let previous_data_home = std::env::var_os("XDG_DATA_HOME");
+        // The test-only lock serializes all environment-mutating fixture tests.
+        unsafe {
+            std::env::set_var("HOME", &dir);
+            std::env::set_var("XDG_DATA_HOME", dir.join("data"));
+        }
         Self {
             _lock: lock,
             previous,
+            previous_data_home,
             dir,
         }
     }
@@ -331,8 +337,28 @@ impl Drop for Home {
         } else {
             unsafe { std::env::remove_var("HOME") };
         }
+        if let Some(value) = self.previous_data_home.take() {
+            unsafe { std::env::set_var("XDG_DATA_HOME", value) };
+        } else {
+            unsafe { std::env::remove_var("XDG_DATA_HOME") };
+        }
         let _ = fs::remove_dir_all(&self.dir);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn database_uses_persistent_user_data_directory() {
+    let home = Home::new();
+    let custom = home.dir.join("custom-data");
+    unsafe { std::env::set_var("XDG_DATA_HOME", &custom) };
+    drop(graph().unwrap());
+    assert!(custom.join("icraftmc/index.sqlite").exists());
+    assert!(!root().unwrap().join("index.sqlite").exists());
+
+    unsafe { std::env::remove_var("XDG_DATA_HOME") };
+    drop(graph().unwrap());
+    assert!(home.dir.join(".local/share/icraftmc/index.sqlite").exists());
 }
 
 struct Fixture {
@@ -926,6 +952,85 @@ fn legacy_iris_blocks_transitions_until_manually_removed() {
 }
 
 #[test]
+fn first_created_profile_becomes_active_without_overriding_later_choices() {
+    let _home = Home::new();
+    graph()
+        .unwrap()
+        .transaction(|tx| tx.upsert_node(&version_key("1.0"), None))
+        .unwrap();
+    let client = Client::test("http://127.0.0.1:0".into());
+
+    assert!(create(&client, "invalid name", "1.0", "Alex", false).is_err());
+    assert!(active_profile(None).is_err());
+    create(&client, "one", "1.0", "Alex", false).unwrap();
+    assert_eq!(active_profile(None).unwrap(), "one");
+    create(&client, "two", "1.0", "Alex", false).unwrap();
+    assert_eq!(active_profile(None).unwrap(), "one");
+
+    set_active_profile("two").unwrap();
+    assert!(create(&client, "one", "1.0", "Alex", false).is_err());
+    create(&client, "three", "1.0", "Alex", false).unwrap();
+    assert_eq!(active_profile(None).unwrap(), "two");
+
+    graph()
+        .unwrap()
+        .connection
+        .execute("DELETE FROM settings WHERE key = 'active_profile'", [])
+        .unwrap();
+    create(&client, "four", "1.0", "Alex", false).unwrap();
+    assert!(active_profile(None).is_err());
+}
+
+#[test]
+fn profile_configuration_and_managed_projects_survive_game_directory_removal() {
+    let _home = Home::new();
+    graph()
+        .unwrap()
+        .transaction(|tx| tx.upsert_node(&version_key("1.0"), None))
+        .unwrap();
+    let client = Client::test("http://127.0.0.1:0".into());
+    create(&client, "one", "1.0", "Alex", false).unwrap();
+    create(&client, "two", "1.0", "Blair", false).unwrap();
+    save_managed(
+        "one",
+        &[ManagedProject {
+            id: "project-id".into(),
+            slug: "example".into(),
+            category: "mod".into(),
+            filename: "example.jar".into(),
+            sha1: "0123456789012345678901234567890123456789".into(),
+            version_id: Some("version-id".into()),
+        }],
+    )
+    .unwrap();
+
+    fs::remove_dir_all(root().unwrap()).unwrap();
+
+    assert_eq!(active_profile(None).unwrap(), "one");
+    let profile = load("one").unwrap();
+    assert_eq!(profile.version, "1.0");
+    assert_eq!(profile.username, "Alex");
+    let projects = managed_projects("one").unwrap();
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0].id, "project-id");
+    assert_eq!(projects[0].slug, "example");
+    assert_eq!(projects[0].filename, "example.jar");
+    assert_eq!(projects[0].version_id.as_deref(), Some("version-id"));
+    let profiles = list_profiles().unwrap();
+    assert_eq!(profiles.len(), 2);
+    assert!(profiles.iter().any(|name| name == "one"));
+    assert!(profiles.iter().any(|name| name == "two"));
+
+    delete_profile_config("one").unwrap();
+    assert_eq!(list_profiles().unwrap(), vec!["two"]);
+    assert!(active_profile(None).is_err());
+    assert!(load("one").is_err());
+    assert!(managed_projects("one").unwrap().is_empty());
+    assert_eq!(load("two").unwrap().username, "Blair");
+    assert_eq!(active_profile(Some("two".into())).unwrap(), "two");
+}
+
+#[test]
 fn active_profile_must_exist() {
     let _home = Home::new();
     assert!(active_profile(None).is_err());
@@ -939,7 +1044,7 @@ fn active_profile_must_exist() {
         },
     )
     .unwrap();
-    atomic(&root().unwrap().join("active-profile"), b"one").unwrap();
+    set_active_profile("one").unwrap();
     assert_eq!(active_profile(None).unwrap(), "one");
     assert!(active_profile(Some("missing".into())).is_err());
 }
@@ -1023,6 +1128,30 @@ fn fabric_name_only_library_downloads_from_maven_fixture() {
         "net/fabricmc/tiny-remapper/0.10.3/tiny-remapper-0.10.3.jar"
     );
     assert!(url.ends_with("/tiny-remapper-0.10.3.jar"));
+    let db = graph().unwrap();
+    let profile_url: String = db
+        .connection
+        .query_row(
+            "SELECT url FROM asset_sources WHERE node = ?1",
+            [file_key(&root().unwrap().join("store/fabric/1.0.json"))],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        profile_url,
+        "https://meta.fabricmc.net/v2/versions/loader/1.0/0.16.0/profile/json"
+    );
+    let library_url: String = db
+        .connection
+        .query_row(
+            "SELECT url FROM asset_sources WHERE node = ?1",
+            [file_key(
+                &root().unwrap().join("store/libraries").join(relative),
+            )],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(library_url, url);
     assert!(fabric_coordinate("../../oops:bad:1").is_err());
 }
 
@@ -1159,6 +1288,170 @@ fn install_downloads_artifacts_concurrently() {
     assert_eq!(server.join().unwrap(), 2, "artifact requests must overlap");
     result.unwrap();
     assert!(installed("1.0").unwrap());
+}
+
+fn repair_fixture() -> Fixture {
+    let jar = b"repair-client";
+    let library = b"repair-library";
+    let asset = b"repair-asset";
+    let hash = sha(asset);
+    let index = serde_json::to_vec(&serde_json::json!({"objects": {
+        "fixture": {"hash": hash, "size": asset.len()}
+    }}))
+    .unwrap();
+    let metadata = serde_json::to_vec(&serde_json::json!({
+        "id": "1.0", "libraries": [{"name": "fixture:library:1", "downloads": {
+            "artifact": {"path": "fixture/library.jar", "url": "https://piston-meta.mojang.com/library.jar",
+                "sha1": sha(library), "size": library.len()}
+        }}],
+        "downloads": {"client": {"url": "https://piston-meta.mojang.com/client.jar",
+            "sha1": sha(jar), "size": jar.len()}},
+        "assetIndex": {"id": "fixture", "url": "https://piston-meta.mojang.com/index.json",
+            "sha1": sha(&index), "size": index.len()}
+    })).unwrap();
+    let project = dependency_fixture_version("example", serde_json::json!([]));
+    Fixture::new(HashMap::from([
+        (
+            "/mc/game/version_manifest_v2.json".into(),
+            fixture_manifest(&metadata),
+        ),
+        ("/version.json".into(), metadata),
+        ("/client.jar".into(), jar.to_vec()),
+        ("/library.jar".into(), library.to_vec()),
+        ("/index.json".into(), index),
+        (format!("/{}/{}", &hash[..2], hash), asset.to_vec()),
+        (
+            "/v2/project/example".into(),
+            serde_json::to_vec(&serde_json::json!({
+                "id": "example", "slug": "example", "project_type": "mod"
+            }))
+            .unwrap(),
+        ),
+        (
+            "/v2/project/example/version".into(),
+            serde_json::to_vec(&vec![project]).unwrap(),
+        ),
+        ("/example.jar".into(), b"example".to_vec()),
+    ]))
+}
+
+#[test]
+fn repair_restores_missing_and_corrupt_files_without_fetching_intact_files() {
+    let _home = Home::new();
+    let server = repair_fixture();
+    let client = Client::test(server.base.clone());
+    install(&client, "1.0").unwrap();
+    let store = root().unwrap().join("store");
+    let jar = store.join("versions/1.0/1.0.jar");
+    let library = store.join("libraries/fixture/library.jar");
+    fs::remove_file(&jar).unwrap();
+    fs::write(&library, b"broken-library").unwrap();
+    let before = server.requests.lock().unwrap().clone();
+
+    repair(&client).unwrap();
+
+    assert_eq!(fs::read(&jar).unwrap(), b"repair-client");
+    assert_eq!(fs::read(&library).unwrap(), b"repair-library");
+    let mut expected = before;
+    *expected.get_mut("/client.jar").unwrap() += 1;
+    *expected.get_mut("/library.jar").unwrap() += 1;
+    assert_eq!(*server.requests.lock().unwrap(), expected);
+    repair(&client).unwrap();
+    assert_eq!(*server.requests.lock().unwrap(), expected);
+}
+
+#[test]
+fn repair_rejects_bad_download_without_replacing_existing_file() {
+    let _home = Home::new();
+    let server = repair_fixture();
+    install(&Client::test(server.base.clone()), "1.0").unwrap();
+    let jar = root().unwrap().join("store/versions/1.0/1.0.jar");
+    fs::write(&jar, b"damaged").unwrap();
+    let bad = Fixture::new(HashMap::from([(
+        "/client.jar".into(),
+        b"bad download".to_vec(),
+    )]));
+
+    assert!(repair(&Client::test(bad.base.clone())).is_err());
+    assert_eq!(fs::read(&jar).unwrap(), b"damaged");
+    assert_eq!(bad.requests.lock().unwrap().get("/client.jar"), Some(&1));
+    repair(&Client::test(server.base.clone())).unwrap();
+    assert_eq!(fs::read(&jar).unwrap(), b"repair-client");
+}
+
+#[test]
+fn repair_restores_deleted_game_directory_and_profile_managed_files() {
+    let _home = Home::new();
+    let server = repair_fixture();
+    let client = Client::test(server.base.clone());
+    create(&client, "one", "1.0", "Alex", false).unwrap();
+    create(&client, "two", "1.0", "Blair", false).unwrap();
+    for name in ["one", "two"] {
+        let mut profile = load(name).unwrap();
+        profile.fabric = true;
+        save(name, &profile).unwrap();
+        add_project(&client, name, "example", false).unwrap();
+    }
+    let game_root = root().unwrap();
+    fs::remove_dir_all(&game_root).unwrap();
+
+    repair(&client).unwrap();
+
+    assert_eq!(active_profile(None).unwrap(), "one");
+    assert_eq!(load("one").unwrap().username, "Alex");
+    assert_eq!(load("two").unwrap().username, "Blair");
+    assert_eq!(
+        fs::read(game_root.join("store/versions/1.0/1.0.jar")).unwrap(),
+        b"repair-client"
+    );
+    assert_eq!(
+        fs::read(game_root.join("store/libraries/fixture/library.jar")).unwrap(),
+        b"repair-library"
+    );
+    let asset_hash = sha(b"repair-asset");
+    assert_eq!(
+        fs::read(
+            game_root
+                .join("store/assets/objects")
+                .join(&asset_hash[..2])
+                .join(&asset_hash)
+        )
+        .unwrap(),
+        b"repair-asset"
+    );
+    assert_eq!(
+        fs::read(game_root.join("store/modrinth").join(sha(b"example"))).unwrap(),
+        b"example"
+    );
+    for name in ["one", "two"] {
+        let game = profile_path(name).unwrap().join("game");
+        for dir in ["saves", "config", "mods", "resourcepacks", "shaderpacks"] {
+            assert!(game.join(dir).is_dir());
+        }
+        assert_eq!(fs::read(game.join("mods/example.jar")).unwrap(), b"example");
+        assert_eq!(managed_projects(name).unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn repair_preserves_unmanaged_files_at_managed_paths() {
+    let _home = Home::new();
+    let server = repair_fixture();
+    let client = Client::test(server.base.clone());
+    create(&client, "one", "1.0", "Alex", false).unwrap();
+    let mut profile = load("one").unwrap();
+    profile.fabric = true;
+    save("one", &profile).unwrap();
+    add_project(&client, "one", "example", false).unwrap();
+    let mods = profile_path("one").unwrap().join("game/mods");
+    let managed = mods.join("example.jar");
+    fs::remove_file(&managed).unwrap();
+    fs::write(&managed, b"user replacement").unwrap();
+    fs::write(mods.join("unrelated.jar"), b"unrelated").unwrap();
+
+    assert!(repair(&client).is_err());
+    assert_eq!(fs::read(managed).unwrap(), b"user replacement");
+    assert_eq!(fs::read(mods.join("unrelated.jar")).unwrap(), b"unrelated");
 }
 
 #[test]
@@ -1390,7 +1683,7 @@ fn install_verifies_downloads_and_rejects_hash_mismatch() {
     assert!(!root().unwrap().join("profiles").exists());
 
     let _ = fs::remove_dir_all(root().unwrap().join("store"));
-    fs::remove_file(root().unwrap().join("index.sqlite")).unwrap();
+    fs::remove_file(database_path().unwrap()).unwrap();
     let bad = b"wrong-client-jar";
     let metadata = serde_json::to_vec(&serde_json::json!({"id":"1.0","downloads":{"client":{"url":"https://piston-meta.mojang.com/client.jar","sha1":sha(jar),"size":jar.len()}},"libraries":[]})).unwrap();
     let server = Fixture::new(HashMap::from([
@@ -1474,11 +1767,7 @@ fn profiles_are_isolated_and_launch_uses_profile_arguments() {
     fs::set_permissions(&java, fs::Permissions::from_mode(0o755)).unwrap();
     let previous_path = std::env::var_os("PATH");
     unsafe { std::env::set_var("PATH", &bindir) };
-    let profile_file = profile_path("A").unwrap().join("profile.json");
-    let mut legacy: Value = serde_json::from_slice(&fs::read(&profile_file).unwrap()).unwrap();
-    legacy["last_launch_username"] = "Previous".into();
-    let original = serde_json::to_vec(&legacy).unwrap();
-    fs::write(&profile_file, &original).unwrap();
+    let original = serde_json::to_value(load("A").unwrap()).unwrap();
 
     assert_eq!(do_launch("A", None).unwrap(), 0);
     let legacy_args = fs::read_to_string(&capture).unwrap();
@@ -1504,9 +1793,9 @@ fn profiles_are_isolated_and_launch_uses_profile_arguments() {
             .unwrap()
             .contains("--username\nAlex")
     );
-    assert_eq!(fs::read(&profile_file).unwrap(), original);
+    assert_eq!(serde_json::to_value(load("A").unwrap()).unwrap(), original);
     assert!(do_launch("A", Some("bad name")).is_err());
-    assert_eq!(fs::read(&profile_file).unwrap(), original);
+    assert_eq!(serde_json::to_value(load("A").unwrap()).unwrap(), original);
     assert_eq!(do_launch("B", None).unwrap(), 0);
     let args = fs::read_to_string(&capture).unwrap();
     assert!(args.contains("--username\nBlair"));

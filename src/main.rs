@@ -19,6 +19,7 @@ mod network;
 mod profiles;
 mod progress;
 mod projects;
+mod repair;
 mod storage;
 
 use fabric::*;
@@ -29,6 +30,7 @@ use network::*;
 use profiles::*;
 use progress::InstallProgress;
 use projects::*;
+use repair::*;
 use storage::*;
 
 fn help_styles() -> clap::builder::styling::Styles {
@@ -99,6 +101,11 @@ enum Top {
         #[arg(value_name = "VERSION_ID", help = "Exact version ID from `list`")]
         id: String,
     },
+    #[command(
+        about = "Scan and repair installed game files and profiles",
+        long_about = "Scan all indexed installations for missing or damaged files, redownload artifacts from their recorded sources, and restore managed profile files. User-owned files are not restored."
+    )]
+    Repair,
     #[command(about = "Remove a manual version installation and unreferenced shared artifacts")]
     Uninstall {
         #[arg(value_name = "VERSION_ID")]
@@ -296,6 +303,10 @@ fn main() -> Result<()> {
             install(&c, &id)?;
             println!("Installed {id}")
         }
+        Top::Repair => {
+            repair(&c)?;
+            println!("Repair complete");
+        }
         Top::Uninstall { id } => {
             if id.is_empty()
                 || !id
@@ -329,30 +340,21 @@ fn main() -> Result<()> {
                 println!("Created {name}")
             }
             Profile::List => {
-                let d = root()?.join("profiles");
-                let active = fs::read_to_string(root()?.join("active-profile")).ok();
-                if d.exists() {
-                    for e in fs::read_dir(d)? {
-                        let e = e?;
-                        if e.path().join("profile.json").exists() {
-                            let name = e.file_name();
-                            let name = name.to_string_lossy();
-                            println!(
-                                "{}{}",
-                                name,
-                                if active.as_deref().is_some_and(|a| a.trim() == name) {
-                                    " (active)"
-                                } else {
-                                    ""
-                                }
-                            );
+                let active = selected_profile()?;
+                for name in list_profiles()? {
+                    println!(
+                        "{}{}",
+                        name,
+                        if active.as_deref() == Some(&name) {
+                            " (active)"
+                        } else {
+                            ""
                         }
-                    }
+                    );
                 }
             }
             Profile::Use { name } => {
-                load(&name)?;
-                atomic(&root()?.join("active-profile"), name.as_bytes())?;
+                set_active_profile(&name)?;
                 println!("Active profile: {name}");
             }
             Profile::Show { name } => {
@@ -360,7 +362,7 @@ fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&load(&name)?)?);
                 graph()?.transaction(|tx| {
                     let roots = tx.roots()?;
-                    for project in managed_projects(&name)? {
+                    for project in managed_projects_on(tx.transaction, &name)? {
                         let manual = roots
                             .iter()
                             .any(|r| r.root == project_root(&name, &project.id) && r.manual);
@@ -418,11 +420,12 @@ fn main() -> Result<()> {
                     }
                     collect_orphans(tx)
                 })?;
-                fs::remove_dir_all(profile_path(&name)?)?;
-                let active = root()?.join("active-profile");
-                if fs::read_to_string(&active).is_ok_and(|s| s.trim() == name) {
-                    fs::remove_file(active)?;
+                match fs::remove_dir_all(profile_path(&name)?) {
+                    Ok(()) => (),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(e) => return Err(e.into()),
                 }
+                delete_profile_config(&name)?;
             }
             Profile::Fabric { name, action } => {
                 let name = active_profile(name)?;

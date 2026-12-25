@@ -4,7 +4,7 @@ pub(super) fn fabric_loader(
     c: &Client,
     mc: &str,
     progress: &mut InstallProgress,
-) -> Result<(String, Value)> {
+) -> Result<(String, Value, Vec<u8>)> {
     let url = format!("https://meta.fabricmc.net/v2/versions/loader/{mc}");
     progress.resolving("Fetching Fabric loaders", Some(&url));
     let a = c.json(&url)?;
@@ -15,8 +15,9 @@ pub(super) fn fabric_loader(
     let loader = x["loader"]["version"].as_str().unwrap().to_string();
     let url = format!("https://meta.fabricmc.net/v2/versions/loader/{mc}/{loader}/profile/json");
     progress.resolving("Fetching Fabric profile", Some(&url));
-    let profile = c.json(&url)?;
-    Ok((loader, profile))
+    let bytes = c.get(&url)?;
+    let profile = serde_json::from_slice(&bytes)?;
+    Ok((loader, profile, bytes))
 }
 pub(super) fn fabric_coordinate(name: &str) -> Result<(PathBuf, String)> {
     let (coordinate, extension) = name.rsplit_once('@').unwrap_or((name, "jar"));
@@ -89,7 +90,7 @@ pub(super) fn enable_fabric(c: &Client, p: &mut ProfileData) -> Result<()> {
         return Ok(());
     }
     let mut progress = InstallProgress::with_title("Installing Fabric for Minecraft", &p.version)?;
-    let (_, v) = fabric_loader(c, &p.version, &mut progress)?;
+    let (loader, v, profile_bytes) = fabric_loader(c, &p.version, &mut progress)?;
     let path = root()?
         .join("store/fabric")
         .join(format!("{}.json", p.version));
@@ -108,21 +109,38 @@ pub(super) fn enable_fabric(c: &Client, p: &mut ProfileData) -> Result<()> {
         .map(|(relative, _, _, _)| store.join("libraries").join(relative))
         .collect();
     files.push(path.clone());
-    for (relative, url, sha, size) in libraries {
+    for (relative, url, sha, size) in &libraries {
         let label = relative.to_string_lossy();
         download_with_progress(
             c,
-            &url,
-            &store.join("libraries").join(&relative),
-            sha,
-            size,
+            url,
+            &store.join("libraries").join(relative),
+            *sha,
+            *size,
             &label,
             Some(&progress),
         )?;
     }
     progress.verifying();
-    atomic(&path, &serde_json::to_vec(&v)?)?;
-    graph()?.transaction(|tx| register_files(tx, &fabric_key(&p.version), &files))?;
+    atomic(&path, &profile_bytes)?;
+    graph()?.transaction(|tx| {
+        register_files(tx, &fabric_key(&p.version), &files)?;
+        let url = format!(
+            "https://meta.fabricmc.net/v2/versions/loader/{}/{loader}/profile/json",
+            p.version
+        );
+        register_asset_source(tx, &path, &url, None, None)?;
+        for (relative, url, sha, size) in &libraries {
+            register_asset_source(
+                tx,
+                &store.join("libraries").join(relative),
+                url,
+                *sha,
+                *size,
+            )?;
+        }
+        Ok(())
+    })?;
     p.fabric = true;
     progress.finish();
     Ok(())

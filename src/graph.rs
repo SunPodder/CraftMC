@@ -1,9 +1,9 @@
 use super::*;
 
 pub(super) fn graph() -> Result<database::Database> {
-    let root = root()?;
-    fs::create_dir_all(&root)?;
-    database::Database::open(&root.join("index.sqlite"))
+    let path = database_path()?;
+    fs::create_dir_all(path.parent().unwrap())?;
+    database::Database::open(&path)
 }
 
 pub(super) fn version_key(id: &str) -> String {
@@ -37,6 +37,35 @@ pub(super) fn register_files(
     tx.replace_dependencies(key, &dependencies)
 }
 
+pub(super) fn file_sha1(path: &Path) -> Result<String> {
+    let mut file = fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut hash = Sha1::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+    }
+    Ok(hex::encode(hash.finalize()))
+}
+
+pub(super) fn register_asset_source(
+    tx: &mut database::GraphTx<'_>,
+    path: &Path,
+    url: &str,
+    sha: Option<&str>,
+    size: Option<u64>,
+) -> Result<()> {
+    let observed = if sha.is_none() {
+        Some(file_sha1(path)?)
+    } else {
+        None
+    };
+    tx.set_asset_source(&file_key(path), url, sha.or(observed.as_deref()), size)
+}
+
 pub(super) fn collect_orphans(tx: &mut database::GraphTx<'_>) -> Result<()> {
     let orphans = tx.orphans()?;
     let store = root()?.join("store");
@@ -45,7 +74,7 @@ pub(super) fn collect_orphans(tx: &mut database::GraphTx<'_>) -> Result<()> {
         if let Some(rest) = node.key.strip_prefix("project:") {
             let (name, id) = rest.split_once(':').context("invalid project graph key")?;
             if !profiles.contains_key(name) {
-                profiles.insert(name.to_owned(), managed_projects(name)?);
+                profiles.insert(name.to_owned(), managed_projects_on(tx.transaction, name)?);
             }
             let projects = profiles.get_mut(name).unwrap();
             if let Some(index) = projects.iter().position(|p| p.id == id) {
@@ -75,7 +104,10 @@ pub(super) fn collect_orphans(tx: &mut database::GraphTx<'_>) -> Result<()> {
     for node in &orphans {
         if let Some(rest) = node.key.strip_prefix("project:") {
             let (name, id) = rest.split_once(':').context("invalid project graph key")?;
-            if let Some(project) = managed_projects(name)?.iter().find(|p| p.id == id) {
+            if let Some(project) = managed_projects_on(tx.transaction, name)?
+                .iter()
+                .find(|p| p.id == id)
+            {
                 let (link, _) = managed_paths(name, project)?;
                 match fs::remove_file(link) {
                     Ok(()) => (),
@@ -93,7 +125,7 @@ pub(super) fn collect_orphans(tx: &mut database::GraphTx<'_>) -> Result<()> {
         }
     }
     for (name, projects) in profiles {
-        save_managed(&name, &projects)?;
+        save_managed_on(tx.transaction, &name, &projects)?;
     }
     tx.remove_nodes(&orphans.into_iter().map(|node| node.key).collect::<Vec<_>>())
 }

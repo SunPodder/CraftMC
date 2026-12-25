@@ -194,6 +194,28 @@ pub(super) fn install_version(c: &Client, id: &str, manual: bool) -> Result<()> 
     graph()?.transaction(|tx| {
         let key = version_key(id);
         register_files(tx, &key, &files)?;
+        for (path, (_, url, sha, size)) in &queue {
+            register_asset_source(tx, path, url, *sha, *size)?;
+        }
+        register_asset_source(
+            tx,
+            &vd.join(format!("{id}.json")),
+            &ver.url,
+            ver.sha1.as_deref(),
+            ver.size,
+        )?;
+        if let Some(ai) = v.get("assetIndex") {
+            let path = store
+                .join("assets/indexes")
+                .join(format!("{}.json", ai["id"].as_str().unwrap_or("")));
+            register_asset_source(
+                tx,
+                &path,
+                ai["url"].as_str().context("asset index URL missing")?,
+                ai["sha1"].as_str(),
+                ai["size"].as_u64(),
+            )?;
+        }
         if manual {
             tx.set_root(&format!("manual:version:{id}"), &key, true)?;
         }

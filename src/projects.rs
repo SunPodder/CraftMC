@@ -11,20 +11,46 @@ pub(super) struct ManagedProject {
     pub(super) version_id: Option<String>,
 }
 
-pub(super) fn managed_projects(name: &str) -> Result<Vec<ManagedProject>> {
-    let path = profile_path(name)?.join("modrinth.json");
-    match fs::read(path) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(e.into()),
+pub(super) fn managed_projects_on(
+    db: &rusqlite::Connection,
+    name: &str,
+) -> Result<Vec<ManagedProject>> {
+    use rusqlite::OptionalExtension;
+    let data: Option<String> = db
+        .query_row(
+            "SELECT projects FROM profiles WHERE name = ?1",
+            [name],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match data {
+        Some(data) => Ok(serde_json::from_str(&data)?),
+        None => Ok(Vec::new()),
     }
 }
 
+pub(super) fn managed_projects(name: &str) -> Result<Vec<ManagedProject>> {
+    managed_projects_on(&graph()?.connection, name)
+}
+
+pub(super) fn save_managed_on(
+    db: &rusqlite::Connection,
+    name: &str,
+    projects: &[ManagedProject],
+) -> Result<()> {
+    let changed = db.execute(
+        "UPDATE profiles SET projects = ?1 WHERE name = ?2",
+        rusqlite::params![serde_json::to_string(projects)?, name],
+    )?;
+    if changed == 0 {
+        bail!("profile {name} does not exist")
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 pub(super) fn save_managed(name: &str, projects: &[ManagedProject]) -> Result<()> {
-    atomic(
-        &profile_path(name)?.join("modrinth.json"),
-        &serde_json::to_vec_pretty(projects)?,
-    )
+    save_managed_on(&graph()?.connection, name, projects)
 }
 
 pub(super) fn managed_paths(name: &str, project: &ManagedProject) -> Result<(PathBuf, PathBuf)> {
@@ -337,6 +363,12 @@ pub(super) fn add_project(c: &Client, name: &str, query: &str, optional: bool) -
                 let (_, path) = managed_paths(name, &item.project)?;
                 tx.upsert_node(&key, None)?;
                 tx.upsert_node(&file_key(&path), Some(&path))?;
+                tx.set_asset_source(
+                    &file_key(&path),
+                    &item.url,
+                    Some(&item.project.sha1),
+                    item.size,
+                )?;
             }
             for item in &planned {
                 let key = project_key(name, &item.project.id);
@@ -359,7 +391,7 @@ pub(super) fn add_project(c: &Client, name: &str, query: &str, optional: bool) -
                 .project
                 .id;
             tx.set_root(&project_root(name, id), &project_key(name, id), true)?;
-            save_managed(name, &projects)
+            save_managed_on(tx.transaction, name, &projects)
         })
     })();
     if let Err(error) = result {

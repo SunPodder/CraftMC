@@ -5,6 +5,12 @@ pub(super) fn root() -> Result<PathBuf> {
         .context("cannot resolve home directory")?
         .join(".icraftmc"))
 }
+pub(super) fn database_path() -> Result<PathBuf> {
+    Ok(dirs::data_dir()
+        .context("cannot resolve user data directory")?
+        .join("icraftmc")
+        .join("index.sqlite"))
+}
 pub(super) fn profile_path(name: &str) -> Result<PathBuf> {
     validate_name(name)?;
     Ok(root()?.join("profiles").join(name))

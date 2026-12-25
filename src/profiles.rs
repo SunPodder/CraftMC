@@ -25,6 +25,13 @@ pub(super) fn create(
     if profile_exists(name)? {
         bail!("profile already exists")
     }
+    #[cfg(any(windows, target_os = "macos"))]
+    if list_profiles()?
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(name))
+    {
+        bail!("profile name conflicts with an existing profile")
+    }
     install_version(c, version, false)?;
     let mut profile = ProfileData {
         version: version.to_owned(),
@@ -66,19 +73,14 @@ pub(super) fn repair_profiles() -> Result<()> {
         for project in managed_projects(&name)? {
             let (link, store) = managed_paths(&name, &project)?;
             match fs::symlink_metadata(&link) {
-                Ok(metadata) => {
-                    if !metadata.file_type().is_symlink() || fs::read_link(&link)? != store {
+                Ok(_) => {
+                    if !managed_file_matches(&link, &store, &project.sha1).unwrap_or(false) {
                         conflicts.push(link);
                     }
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    #[cfg(unix)]
-                    std::os::unix::fs::symlink(&store, &link).with_context(|| {
-                        format!("cannot restore managed link {}", link.display())
-                    })?;
-                    #[cfg(windows)]
-                    std::os::windows::fs::symlink_file(&store, &link).with_context(|| {
-                        format!("cannot restore managed link {}", link.display())
+                    create_managed_file(&store, &link).with_context(|| {
+                        format!("cannot restore managed file {}", link.display())
                     })?;
                 }
                 Err(error) => {

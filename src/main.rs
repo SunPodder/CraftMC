@@ -14,6 +14,7 @@ mod database;
 mod fabric;
 mod graph;
 mod install;
+mod java;
 mod launch;
 mod network;
 mod profiles;
@@ -25,6 +26,7 @@ mod storage;
 use fabric::*;
 use graph::*;
 use install::*;
+use java::*;
 use launch::*;
 use network::*;
 use profiles::*;
@@ -111,6 +113,11 @@ enum Top {
         #[arg(value_name = "VERSION_ID")]
         id: String,
     },
+    #[command(about = "Install, list, or uninstall managed Java runtimes")]
+    Java {
+        #[command(subcommand)]
+        command: Java,
+    },
     #[command(about = "Create and manage isolated game profiles")]
     Profile {
         #[command(subcommand)]
@@ -151,6 +158,24 @@ enum Top {
             help = "Override the profile offline username for this launch"
         )]
         username: Option<String>,
+    },
+}
+#[derive(Subcommand)]
+enum Java {
+    #[command(about = "Install an Adoptium Java runtime for a major version")]
+    Install {
+        #[arg(value_name = "MAJOR", help = "Java major version, for example 21")]
+        major: u32,
+    },
+    #[command(about = "List indexed managed Java runtimes and their installation status")]
+    List,
+    #[command(about = "Remove a manual Java installation and unreferenced files")]
+    Uninstall {
+        #[arg(
+            value_name = "MAJOR",
+            help = "Major version of the manually installed runtime"
+        )]
+        major: u32,
     },
 }
 #[derive(Subcommand)]
@@ -329,6 +354,21 @@ fn main() -> Result<()> {
             })?;
             println!("Uninstalled {id}")
         }
+        Top::Java { command } => match command {
+            Java::Install { major } => {
+                install_java(&c, major, true)?;
+                println!("Installed Java {major}");
+            }
+            Java::List => {
+                for (major, manual) in list_java()? {
+                    println!("{major}\t{}", if manual { "manual" } else { "automatic" });
+                }
+            }
+            Java::Uninstall { major } => {
+                uninstall_java(major)?;
+                println!("Uninstalled Java {major}");
+            }
+        },
         Top::Profile { command } => match command {
             Profile::Create {
                 name,

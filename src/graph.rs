@@ -79,9 +79,14 @@ pub(super) fn collect_orphans(tx: &mut database::GraphTx<'_>) -> Result<()> {
             let projects = profiles.get_mut(name).unwrap();
             if let Some(index) = projects.iter().position(|p| p.id == id) {
                 let (link, target) = managed_paths(name, &projects[index])?;
-                match fs::read_link(&link) {
-                    Ok(actual) if actual == target => (),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                match managed_file_matches(&link, &target, &projects[index].sha1) {
+                    Ok(true) => (),
+                    Err(e)
+                        if e.downcast_ref::<std::io::Error>()
+                            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+                    {
+                        ()
+                    }
                     _ => bail!(
                         "refusing to remove modified or unmanaged file {}",
                         link.display()
@@ -102,6 +107,9 @@ pub(super) fn collect_orphans(tx: &mut database::GraphTx<'_>) -> Result<()> {
         }
     }
     for node in &orphans {
+        if let Some(major) = node.key.strip_prefix("java:") {
+            java::remove_java_dir(major.parse()?)?;
+        }
         if let Some(rest) = node.key.strip_prefix("project:") {
             let (name, id) = rest.split_once(':').context("invalid project graph key")?;
             if let Some(project) = managed_projects_on(tx.transaction, name)?

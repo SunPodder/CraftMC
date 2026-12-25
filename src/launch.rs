@@ -61,17 +61,8 @@ pub(super) fn do_launch(name: &str, requested_username: Option<&str>) -> Result<
     if !installed(&p.version)? {
         bail!("profile Minecraft version is not fully installed")
     }
-    let output = Command::new("java")
-        .arg("-version")
-        .output()
-        .context("Java is unavailable; install Java and ensure java is on PATH")?;
-    if !output.status.success() {
-        bail!(
-            "Java is unusable (java -version exited with {})",
-            output.status
-        );
-    }
     let base_meta = mcmeta(&p.version)?;
+    let java = java::select_java(&Client::new(), java::required_java(&base_meta)?, &p.version)?;
     let mut meta = base_meta.clone();
     let mut cp = Vec::new();
     let store = root()?.join("store");
@@ -251,7 +242,7 @@ pub(super) fn do_launch(name: &str, requested_username: Option<&str>) -> Result<
     for arg in &mut args {
         *arg = arg.replace("${classpath}", &classpath);
     }
-    let mut cmd = Command::new("java");
+    let mut cmd = Command::new(java);
     cmd.args(args).current_dir(&game);
     let status = cmd.status().context("failed to start Java")?;
     Ok(status.code().unwrap_or(1))

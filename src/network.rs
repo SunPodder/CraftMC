@@ -44,6 +44,8 @@ impl Client {
                 .replacen("https://maven.fabricmc.net", b, 1)
                 .replacen("https://api.modrinth.com", b, 1)
                 .replacen("https://cdn.modrinth.com", b, 1)
+                .replacen("https://api.adoptium.net", b, 1)
+                .replacen("https://github.com", b, 1)
         } else {
             url.into()
         };

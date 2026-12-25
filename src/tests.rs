@@ -68,6 +68,77 @@ fn installed_list_cli_rejects_manifest_only_options_and_old_command() {
 }
 
 #[test]
+fn java_cli_accepts_major_versions_and_rejects_invalid_commands() {
+    for (verb, expected) in [("install", 21), ("uninstall", 17)] {
+        let major = expected.to_string();
+        let cli = Cli::try_parse_from(["icraftmc", "java", verb, &major]).unwrap();
+        match cli.command {
+            Top::Java {
+                command: Java::Install { major },
+            } if verb == "install" => assert_eq!(major, expected),
+            Top::Java {
+                command: Java::Uninstall { major },
+            } if verb == "uninstall" => assert_eq!(major, expected),
+            _ => panic!("unexpected Java command"),
+        }
+    }
+    assert!(matches!(
+        Cli::try_parse_from(["icraftmc", "java", "list"])
+            .unwrap()
+            .command,
+        Top::Java {
+            command: Java::List
+        }
+    ));
+    for args in [
+        vec!["icraftmc", "java"],
+        vec!["icraftmc", "java", "install"],
+        vec!["icraftmc", "java", "install", "latest"],
+        vec!["icraftmc", "java", "uninstall", "-1"],
+    ] {
+        assert!(Cli::try_parse_from(args).is_err());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_profile_names_reject_reserved_device_names() {
+    for name in ["CON", "con", "COM1", "LPT9"] {
+        assert!(profile_path(name).is_err(), "{name}");
+    }
+    for name in ["COM0", "Alex", "Player_1"] {
+        assert!(profile_path(name).is_ok(), "{name}");
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn profile_creation_rejects_case_only_duplicate_before_install() {
+    let _home = Home::new();
+    save(
+        "Survival",
+        &ProfileData {
+            version: "1.0".into(),
+            username: "Alex".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let server = Fixture::new(HashMap::new());
+    assert!(
+        create(
+            &Client::test(server.base.clone()),
+            "survival",
+            "missing",
+            "Alex",
+            false
+        )
+        .is_err()
+    );
+    assert!(server.requests.lock().unwrap().is_empty());
+}
+
+#[test]
 fn profile_create_cli_accepts_positional_version_and_username_options() {
     for (option, fabric) in [("--username", false), ("-u", true)] {
         let mut args = vec![
@@ -301,6 +372,12 @@ struct Home {
     _lock: std::sync::MutexGuard<'static, ()>,
     previous: Option<std::ffi::OsString>,
     previous_data_home: Option<std::ffi::OsString>,
+    previous_test_home: Option<std::ffi::OsString>,
+    previous_test_data: Option<std::ffi::OsString>,
+    #[cfg(unix)]
+    previous_path: Option<std::ffi::OsString>,
+    #[cfg(windows)]
+    previous_system_java: Option<std::ffi::OsString>,
     dir: PathBuf,
 }
 impl Home {
@@ -317,15 +394,43 @@ impl Home {
         fs::create_dir_all(&dir).unwrap();
         let previous = std::env::var_os("HOME");
         let previous_data_home = std::env::var_os("XDG_DATA_HOME");
+        let previous_test_home = std::env::var_os("ICRAFTMC_TEST_HOME");
+        let previous_test_data = std::env::var_os("ICRAFTMC_TEST_DATA_DIR");
+        #[cfg(unix)]
+        let previous_path = {
+            use std::os::unix::fs::PermissionsExt;
+            let bin = dir.join("bin");
+            fs::create_dir_all(&bin).unwrap();
+            let java = bin.join("java");
+            fs::write(&java, "#!/bin/sh\necho 'openjdk version \"21.0.1\"' >&2\n").unwrap();
+            fs::set_permissions(&java, fs::Permissions::from_mode(0o755)).unwrap();
+            let previous = std::env::var_os("PATH");
+            unsafe { std::env::set_var("PATH", &bin) };
+            previous
+        };
+        #[cfg(windows)]
+        let previous_system_java = {
+            let previous = std::env::var_os("ICRAFTMC_TEST_SYSTEM_JAVA_MAJOR");
+            unsafe { std::env::set_var("ICRAFTMC_TEST_SYSTEM_JAVA_MAJOR", "21") };
+            previous
+        };
         // The test-only lock serializes all environment-mutating fixture tests.
         unsafe {
             std::env::set_var("HOME", &dir);
             std::env::set_var("XDG_DATA_HOME", dir.join("data"));
+            std::env::set_var("ICRAFTMC_TEST_HOME", &dir);
+            std::env::set_var("ICRAFTMC_TEST_DATA_DIR", dir.join("data"));
         }
         Self {
             _lock: lock,
             previous,
             previous_data_home,
+            previous_test_home,
+            previous_test_data,
+            #[cfg(unix)]
+            previous_path,
+            #[cfg(windows)]
+            previous_system_java,
             dir,
         }
     }
@@ -342,14 +447,43 @@ impl Drop for Home {
         } else {
             unsafe { std::env::remove_var("XDG_DATA_HOME") };
         }
+        for (key, value) in [
+            ("ICRAFTMC_TEST_HOME", self.previous_test_home.take()),
+            ("ICRAFTMC_TEST_DATA_DIR", self.previous_test_data.take()),
+        ] {
+            unsafe {
+                if let Some(value) = value {
+                    std::env::set_var(key, value);
+                } else {
+                    std::env::remove_var(key);
+                }
+            }
+        }
+        #[cfg(unix)]
+        unsafe {
+            if let Some(value) = self.previous_path.take() {
+                std::env::set_var("PATH", value);
+            } else {
+                std::env::remove_var("PATH");
+            }
+        }
+        #[cfg(windows)]
+        unsafe {
+            if let Some(value) = self.previous_system_java.take() {
+                std::env::set_var("ICRAFTMC_TEST_SYSTEM_JAVA_MAJOR", value);
+            } else {
+                std::env::remove_var("ICRAFTMC_TEST_SYSTEM_JAVA_MAJOR");
+            }
+        }
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn database_uses_persistent_user_data_directory() {
     let home = Home::new();
+    unsafe { std::env::remove_var("ICRAFTMC_TEST_DATA_DIR") };
     let custom = home.dir.join("custom-data");
     unsafe { std::env::set_var("XDG_DATA_HOME", &custom) };
     drop(graph().unwrap());
@@ -426,6 +560,187 @@ impl Drop for Fixture {
         }
     }
 }
+fn java_fixture_archive() -> Vec<u8> {
+    if cfg!(windows) {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file("jre/bin/java.exe", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"fixture java").unwrap();
+        zip.finish().unwrap().into_inner()
+    } else {
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut tar = tar::Builder::new(encoder);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(12);
+        header.set_mode(0o755);
+        header.set_cksum();
+        tar.append_data(&mut header, "jre/bin/java", &b"fixture java"[..])
+            .unwrap();
+        tar.into_inner().unwrap().finish().unwrap()
+    }
+}
+
+#[test]
+fn java_install_reuses_promotes_and_retains_shared_runtime() {
+    let _home = Home::new();
+    let archive = java_fixture_archive();
+    let checksum = hex::encode(sha2::Sha256::digest(&archive));
+    let metadata = serde_json::to_vec(&serde_json::json!([{"binary":{"package":{
+        "link":"https://github.com/runtime", "checksum":checksum, "size":archive.len()
+    }}}]))
+    .unwrap();
+    let fixture = Fixture::new(HashMap::from([
+        ("/v3/assets/latest/21/hotspot".into(), metadata),
+        ("/runtime".into(), archive),
+    ]));
+    let client = Client::test(fixture.base.clone());
+    let executable = install_java(&client, 21, false).unwrap();
+    assert_eq!(fs::read(&executable).unwrap(), b"fixture java");
+    fs::remove_file(&executable).unwrap();
+    repair(&client).unwrap();
+    assert_eq!(fs::read(&executable).unwrap(), b"fixture java");
+    graph()
+        .unwrap()
+        .transaction(|tx| {
+            tx.upsert_node(&version_key("fixture"), None)?;
+            tx.replace_dependencies(&version_key("fixture"), &[java_key(21)])?;
+            tx.set_root("manual:version:fixture", &version_key("fixture"), true)
+        })
+        .unwrap();
+    assert_eq!(list_java().unwrap(), vec![(21, false)]);
+    assert_eq!(install_java(&client, 21, true).unwrap(), executable);
+    assert_eq!(list_java().unwrap(), vec![(21, true)]);
+    assert_eq!(
+        *fixture.requests.lock().unwrap().get("/runtime").unwrap(),
+        1
+    );
+    uninstall_java(21).unwrap();
+    assert_eq!(list_java().unwrap(), vec![(21, false)]);
+    assert!(executable.exists());
+    assert!(uninstall_java(21).is_err());
+    graph()
+        .unwrap()
+        .transaction(|tx| {
+            tx.remove_root("manual:version:fixture")?;
+            collect_orphans(tx)
+        })
+        .unwrap();
+    assert!(list_java().unwrap().is_empty());
+    assert!(!executable.exists());
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn minecraft_install_prefers_suitable_system_java_and_tracks_automatic_fallback() {
+    for system_major in [Some(21), Some(25), Some(17), None] {
+        let home = Home::new();
+        #[cfg(unix)]
+        {
+            let java = home.dir.join("bin/java");
+            if let Some(major) = system_major {
+                fs::write(
+                    &java,
+                    format!("#!/bin/sh\necho 'openjdk version \"{major}.0.1\"' >&2\n"),
+                )
+                .unwrap();
+            } else {
+                fs::remove_file(java).unwrap();
+            }
+        }
+        #[cfg(windows)]
+        unsafe {
+            std::env::set_var(
+                "ICRAFTMC_TEST_SYSTEM_JAVA_MAJOR",
+                system_major.map_or_else(|| "missing".to_owned(), |v| v.to_string()),
+            );
+        }
+        let jar = b"fixture-client";
+        let metadata = serde_json::to_vec(&serde_json::json!({
+            "id": "1.0", "libraries": [], "javaVersion": {"majorVersion": 21},
+            "downloads": {"client": {"url": "https://piston-meta.mojang.com/client.jar",
+                "sha1": sha(jar), "size": jar.len()}}
+        }))
+        .unwrap();
+        let archive = java_fixture_archive();
+        let java_metadata = serde_json::to_vec(&serde_json::json!([{"binary":{"package":{
+            "link":"https://github.com/runtime", "checksum":hex::encode(sha2::Sha256::digest(&archive)),
+            "size":archive.len()
+        }}}])).unwrap();
+        let fixture = Fixture::new(HashMap::from([
+            (
+                "/mc/game/version_manifest_v2.json".into(),
+                fixture_manifest(&metadata),
+            ),
+            ("/version.json".into(), metadata),
+            ("/client.jar".into(), jar.to_vec()),
+            ("/v3/assets/latest/21/hotspot".into(), java_metadata),
+            ("/runtime".into(), archive),
+        ]));
+        let client = Client::test(fixture.base.clone());
+        install(&client, "1.0").unwrap();
+        let selected = java::select_java(&client, 21, "1.0").unwrap();
+        let fallback = system_major.is_none_or(|major| major < 21);
+        let deps = graph()
+            .unwrap()
+            .transaction(|tx| tx.dependencies(&version_key("1.0")))
+            .unwrap();
+        assert_eq!(
+            deps.iter().filter(|key| *key == &java_key(21)).count(),
+            usize::from(fallback)
+        );
+        assert_eq!(
+            list_java().unwrap(),
+            if fallback { vec![(21, false)] } else { vec![] }
+        );
+        let requests = fixture.requests.lock().unwrap();
+        assert_eq!(
+            requests
+                .get("/v3/assets/latest/21/hotspot")
+                .copied()
+                .unwrap_or(0),
+            usize::from(fallback)
+        );
+        assert_eq!(
+            requests.get("/runtime").copied().unwrap_or(0),
+            usize::from(fallback)
+        );
+        drop(requests);
+        if fallback {
+            assert_eq!(fs::read(&selected).unwrap(), b"fixture java");
+            graph()
+                .unwrap()
+                .transaction(|tx| {
+                    tx.remove_root("manual:version:1.0")?;
+                    collect_orphans(tx)
+                })
+                .unwrap();
+            assert!(list_java().unwrap().is_empty());
+            assert!(!selected.exists());
+        } else {
+            #[cfg(unix)]
+            assert_eq!(selected, PathBuf::from("java"));
+            #[cfg(windows)]
+            assert_eq!(selected, PathBuf::from("fixture-java"));
+        }
+    }
+}
+
+#[test]
+fn java_install_rejects_bad_archive_checksum_without_indexing() {
+    let _home = Home::new();
+    let archive = java_fixture_archive();
+    let metadata = serde_json::to_vec(&serde_json::json!([{"binary":{"package":{
+        "link":"https://github.com/runtime", "checksum":"0".repeat(64), "size":archive.len()
+    }}}]))
+    .unwrap();
+    let fixture = Fixture::new(HashMap::from([
+        ("/v3/assets/latest/21/hotspot".into(), metadata),
+        ("/runtime".into(), archive),
+    ]));
+    assert!(install_java(&Client::test(fixture.base.clone()), 21, true).is_err());
+    assert!(list_java().unwrap().is_empty());
+}
+
 fn sha(bytes: &[u8]) -> String {
     hex::encode(Sha1::digest(bytes))
 }
@@ -1759,7 +2074,7 @@ fn profiles_are_isolated_and_launch_uses_profile_arguments() {
     fs::write(
         &java,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
+            "#!/bin/sh\nif [ \"$1\" = '-version' ]; then echo 'openjdk version \"21.0.1\"' >&2; exit 0; fi\nprintf '%s\\n' \"$@\" > '{}'\n",
             capture.display()
         ),
     )

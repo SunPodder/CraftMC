@@ -129,6 +129,7 @@ pub(super) fn repair(c: &Client) -> Result<()> {
         return Err(err);
     }
     progress.verifying();
+    java::repair_java()?;
     repair_profiles()?;
     progress.finish_with_message("Repair completed");
     Ok(())

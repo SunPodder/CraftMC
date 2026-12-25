@@ -303,8 +303,8 @@ pub(super) fn add_project(c: &Client, name: &str, query: &str, optional: bool) -
     for item in &planned {
         let installed = projects.iter().find(|p| p.id == item.project.id);
         let (link, store) = managed_paths(name, installed.unwrap_or(&item.project))?;
-        if installed.is_some() {
-            if fs::read_link(&link).ok().as_deref() != Some(store.as_path()) {
+        if let Some(installed) = installed {
+            if !managed_file_matches(&link, &store, &installed.sha1).unwrap_or(false) {
                 bail!(
                     "installed dependency {} has a missing or modified file {}",
                     item.project.slug,
@@ -345,10 +345,7 @@ pub(super) fn add_project(c: &Client, name: &str, query: &str, optional: bool) -
     let result: Result<()> = (|| {
         for (link, store) in &links {
             fs::create_dir_all(link.parent().unwrap())?;
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(store, link)?;
-            #[cfg(windows)]
-            std::os::windows::fs::symlink_file(store, link)?;
+            create_managed_file(store, link)?;
             created.push(link);
         }
         let additions: Vec<_> = planned

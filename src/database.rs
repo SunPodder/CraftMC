@@ -65,7 +65,11 @@ impl Database {
                  node TEXT NOT NULL REFERENCES nodes(key) ON DELETE CASCADE,
                  manual INTEGER NOT NULL CHECK (manual IN (0, 1))
              );
-             CREATE INDEX IF NOT EXISTS roots_by_node ON roots(node);",
+             CREATE INDEX IF NOT EXISTS roots_by_node ON roots(node);
+             CREATE TABLE IF NOT EXISTS java_checksums (
+                 node TEXT PRIMARY KEY NOT NULL REFERENCES nodes(key) ON DELETE CASCADE,
+                 sha256 TEXT NOT NULL
+             );",
         )?;
         Ok(Self { connection })
     }

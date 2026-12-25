@@ -65,6 +65,7 @@ pub(super) fn install_version(c: &Client, id: &str, manual: bool) -> Result<()> 
         bail!("version metadata verification failed")
     }
     let v: Value = serde_json::from_slice(&bytes)?;
+    let java_major = java::required_java(&v)?;
     let store = root()?.join("store");
     let vd = store.join("versions").join(id);
     atomic(&vd.join(format!("{id}.json")), &bytes)?;
@@ -191,9 +192,20 @@ pub(super) fn install_version(c: &Client, id: &str, manual: bool) -> Result<()> 
                 .join(format!("{}.json", ai["id"].as_str().unwrap_or(""))),
         );
     }
+    let managed_java = if java::system_java(java_major).is_none() {
+        java::install_java(c, java_major, false)?;
+        Some(java::java_key(java_major))
+    } else {
+        None
+    };
     graph()?.transaction(|tx| {
         let key = version_key(id);
         register_files(tx, &key, &files)?;
+        if let Some(java) = &managed_java {
+            let mut dependencies = tx.dependencies(&key)?;
+            dependencies.push(java.clone());
+            tx.replace_dependencies(&key, &dependencies)?;
+        }
         for (path, (_, url, sha, size)) in &queue {
             register_asset_source(tx, path, url, *sha, *size)?;
         }

@@ -1666,7 +1666,7 @@ fn profile_show_lists_only_installed_managed_projects() {
         })
         .unwrap();
     let output = profile_show("one").unwrap();
-    assert!(output.contains("  iris  manual\n    sodium  automatic"));
+    assert!(output.contains("  ├── iris  manual\n  │   └── sodium  automatic"));
     assert!(!output.contains("{\"version\""));
 }
 
@@ -1715,15 +1715,15 @@ fn profile_show_renders_shared_dependencies_cycles_and_disconnected_projects() {
     let output = profile_show("one").unwrap();
     assert!(
         output.contains(
-            "  a  manual\n    b  automatic\n      c  automatic\n        a  manual (cycle)"
+            "  ├── a  manual\n  │   └── b  automatic\n  │       └── c  automatic\n  │           └── a  manual (cycle)"
         ),
         "{output}"
     );
     assert!(
-        output.contains("  d  manual\n    b  automatic (see above)"),
+        output.contains("  ├── d  manual\n  │   └── b  automatic\n  │       └── ..."),
         "{output}"
     );
-    assert!(output.contains("  orphan  automatic"), "{output}");
+    assert!(output.contains("  └── orphan  automatic"), "{output}");
 }
 
 #[test]

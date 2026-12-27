@@ -271,7 +271,8 @@ pub(super) fn profile_show(name: &str) -> Result<String> {
             fn render(
                 output: &mut String,
                 index: usize,
-                depth: usize,
+                prefix: &str,
+                last: bool,
                 projects: &[ManagedProject],
                 manual: &[bool],
                 children: &[Vec<usize>],
@@ -280,28 +281,32 @@ pub(super) fn profile_show(name: &str) -> Result<String> {
             ) -> Result<()> {
                 let cycle = path[index];
                 let repeated = visited[index];
-                writeln!(
-                    output,
-                    "  {}{}  {}{}",
-                    "  ".repeat(depth),
-                    projects[index].slug,
-                    if manual[index] { "manual" } else { "automatic" },
-                    if cycle {
-                        " (cycle)"
-                    } else if repeated {
-                        " (see above)"
+                writeln!(output, "{}", {
+                    let line = format!(
+                        "  {prefix}{}{}  {}{}",
+                        if last { "└── " } else { "├── " },
+                        projects[index].slug,
+                        if manual[index] { "manual" } else { "automatic" },
+                        if cycle { " (cycle)" } else { "" }
+                    );
+                    if prefix.is_empty() {
+                        line
                     } else {
-                        ""
+                        console::Style::new().dim().apply_to(line).to_string()
                     }
-                )?;
+                })?;
                 visited[index] = true;
                 if !cycle && !repeated {
                     path[index] = true;
-                    for &child in &children[index] {
+                    for (position, &child) in children[index].iter().enumerate() {
+                        let child_last = position + 1 == children[index].len();
+                        let child_prefix =
+                            format!("{prefix}{}", if last { "    " } else { "│   " });
                         render(
                             output,
                             child,
-                            depth + 1,
+                            &child_prefix,
+                            child_last,
                             projects,
                             manual,
                             children,
@@ -310,38 +315,49 @@ pub(super) fn profile_show(name: &str) -> Result<String> {
                         )?;
                     }
                     path[index] = false;
+                } else if !cycle && !children[index].is_empty() {
+                    writeln!(
+                        output,
+                        "{}",
+                        console::Style::new().dim().apply_to(format!(
+                            "  {prefix}{}└── ...",
+                            if last { "    " } else { "│   " }
+                        ))
+                    )?;
                 }
                 Ok(())
             }
             let mut visited = vec![false; projects.len()];
             let mut path = vec![false; projects.len()];
-            for index in 0..projects.len() {
-                if manual[index] {
-                    render(
-                        &mut output,
-                        index,
-                        0,
-                        &projects,
-                        &manual,
-                        &children,
-                        &mut visited,
-                        &mut path,
-                    )?;
-                }
+            let roots: Vec<_> = (0..projects.len()).filter(|&index| manual[index]).collect();
+            for &index in &roots {
+                render(
+                    &mut output,
+                    index,
+                    "",
+                    false,
+                    &projects,
+                    &manual,
+                    &children,
+                    &mut visited,
+                    &mut path,
+                )?;
             }
-            for index in 0..projects.len() {
-                if !visited[index] {
-                    render(
-                        &mut output,
-                        index,
-                        0,
-                        &projects,
-                        &manual,
-                        &children,
-                        &mut visited,
-                        &mut path,
-                    )?;
-                }
+            let remaining: Vec<_> = (0..projects.len())
+                .filter(|&index| !visited[index])
+                .collect();
+            for (position, &index) in remaining.iter().enumerate() {
+                render(
+                    &mut output,
+                    index,
+                    "",
+                    position + 1 == remaining.len(),
+                    &projects,
+                    &manual,
+                    &children,
+                    &mut visited,
+                    &mut path,
+                )?;
             }
         }
         Ok(())

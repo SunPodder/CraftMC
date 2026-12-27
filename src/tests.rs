@@ -39,6 +39,7 @@ fn installed_list_uses_index_offline_and_applies_query_and_limit() {
             limit,
         )
         .unwrap()
+        .0
     };
     assert_eq!(
         list(None, None),
@@ -83,7 +84,9 @@ fn manifest_listing_marks_indexed_versions_without_changing_filters_or_order() {
     )]));
     let client = Client::test(server.base.clone());
     assert_eq!(
-        list_versions(&client, false, None, false, VersionSort::Newest, None).unwrap(),
+        list_versions(&client, false, None, false, VersionSort::Newest, None)
+            .unwrap()
+            .0,
         vec![
             ("snapshot".into(), "snapshot".into(), true),
             ("2.0".into(), "release".into(), false),
@@ -99,9 +102,93 @@ fn manifest_listing_marks_indexed_versions_without_changing_filters_or_order() {
             VersionSort::Id,
             Some(1)
         )
-        .unwrap(),
+        .unwrap()
+        .0,
         vec![("1.0".into(), "release".into(), true)]
     );
+}
+
+#[test]
+fn version_listing_defaults_to_recent_results_but_installed_is_complete() {
+    let _home = Home::new();
+    let versions: Vec<_> = (0..25)
+        .map(|i| {
+            serde_json::json!({
+                "id": format!("version-{i:02}"), "type": "release",
+                "releaseTime": format!("{i:02}"), "url": "https://example.com/version"
+            })
+        })
+        .collect();
+    graph()
+        .unwrap()
+        .transaction(|tx| {
+            for i in 0..25 {
+                let id = format!("version-{i:02}");
+                tx.upsert_node(&version_key(&id), None)?;
+                tx.set_root(&format!("manual:version:{id}"), &version_key(&id), true)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let server = Fixture::new(HashMap::from([(
+        "/mc/game/version_manifest_v2.json".into(),
+        serde_json::to_vec(&serde_json::json!({"versions": versions})).unwrap(),
+    )]));
+    let client = Client::test(server.base.clone());
+    let list = |installed, limit| {
+        list_versions(&client, installed, None, true, VersionSort::Newest, limit).unwrap()
+    };
+    let (recent, truncated) = list(false, None);
+    assert!(truncated);
+    assert_eq!(recent.len(), 10);
+    assert_eq!(recent.first().unwrap().0, "version-24");
+    assert_eq!(recent.last().unwrap().0, "version-15");
+    let (all, truncated) = list(false, Some(25));
+    assert!(!truncated);
+    assert_eq!(all.len(), 25);
+    let (installed, truncated) = list(true, None);
+    assert!(!truncated);
+    assert_eq!(installed.len(), 25);
+    let (limited, truncated) = list(false, Some(3));
+    assert!(truncated);
+    assert_eq!(limited.len(), 3);
+}
+
+#[test]
+fn version_listing_truncation_boundary_is_based_on_matching_results() {
+    let _home = Home::new();
+    let versions: Vec<_> = (0..11)
+        .map(|i| {
+            serde_json::json!({
+                "id": format!("release-{i:02}"), "type": "release",
+                "releaseTime": format!("{i:02}"), "url": "https://example.com/version"
+            })
+        })
+        .collect();
+    let server = Fixture::new(HashMap::from([(
+        "/mc/game/version_manifest_v2.json".into(),
+        serde_json::to_vec(&serde_json::json!({"versions": versions})).unwrap(),
+    )]));
+    let client = Client::test(server.base.clone());
+    let (ten, truncated) = list_versions(
+        &client,
+        false,
+        Some("release-0".into()),
+        true,
+        VersionSort::Newest,
+        None,
+    )
+    .unwrap();
+    assert_eq!(ten.len(), 10);
+    assert!(!truncated);
+    let (eleven, truncated) =
+        list_versions(&client, false, None, true, VersionSort::Newest, None).unwrap();
+    assert_eq!(eleven.len(), 10);
+    assert!(truncated);
+    let (all, truncated) =
+        list_versions(&client, false, None, true, VersionSort::Newest, Some(11)).unwrap();
+    assert_eq!(all.len(), 11);
+    assert!(!truncated);
 }
 
 #[test]
@@ -130,6 +217,7 @@ fn version_cli_nests_commands_and_validates_list_options() {
         .is_ok()
     );
     for args in [
+        vec!["craftmc", "version", "list", "--unlimited"],
         vec!["craftmc", "version", "list", "--installed", "--all"],
         vec!["craftmc", "version", "list", "--installed", "--sort", "id"],
         vec!["craftmc", "version", "list", "--release-only"],
@@ -218,13 +306,60 @@ fn project_cli_accepts_explicit_or_active_profile() {
 }
 
 #[test]
+fn profile_and_launch_cli_accept_explicit_or_active_profile() {
+    for (base, kind) in [
+        (vec!["craftmc", "profile", "show"], "show"),
+        (vec!["craftmc", "profile", "delete"], "delete"),
+        (
+            vec!["craftmc", "profile", "set-version", "1.20"],
+            "set-version",
+        ),
+        (vec!["craftmc", "launch"], "launch"),
+    ] {
+        for expected in [None, Some("creative")] {
+            let mut args = base.clone();
+            if let Some(name) = expected {
+                args.extend(["--profile", name]);
+            }
+            let selected = match Cli::try_parse_from(args).unwrap().command {
+                Top::Profile {
+                    command: Profile::Show { name },
+                } if kind == "show" => name,
+                Top::Profile {
+                    command: Profile::Delete { name },
+                } if kind == "delete" => name,
+                Top::Profile {
+                    command: Profile::SetVersion { name, version },
+                } if kind == "set-version" => {
+                    assert_eq!(version, "1.20");
+                    name
+                }
+                Top::Launch { name, .. } if kind == "launch" => name,
+                _ => panic!("unexpected command"),
+            };
+            assert_eq!(selected.as_deref(), expected);
+        }
+    }
+    for args in [
+        vec!["craftmc", "profile", "show", "creative"],
+        vec!["craftmc", "profile", "delete", "creative"],
+        vec!["craftmc", "profile", "set-version", "creative", "1.20"],
+        vec!["craftmc", "profile", "fabric", "creative", "on"],
+        vec!["craftmc", "launch", "creative"],
+        vec!["craftmc", "profile", "show", "--profile"],
+    ] {
+        assert!(Cli::try_parse_from(args).is_err());
+    }
+}
+
+#[test]
 fn fabric_cli_accepts_on_off_and_optional_profile() {
     for (action, profile) in [("on", None), ("off", Some("creative"))] {
         let mut args = vec!["craftmc", "profile", "fabric"];
-        if let Some(name) = profile {
-            args.push(name);
-        }
         args.push(action);
+        if let Some(name) = profile {
+            args.extend(["--profile", name]);
+        }
         match Cli::try_parse_from(args).unwrap().command {
             Top::Profile {
                 command:
@@ -562,7 +697,10 @@ struct Home {
 }
 impl Home {
     fn new() -> Self {
-        let lock = ENV_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
+        let lock = ENV_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let dir = std::env::temp_dir().join(format!(
             "icraft-fixture-{}-{}",
             std::process::id(),
@@ -1476,8 +1614,22 @@ fn profile_show_lists_only_installed_managed_projects() {
         fabric: true,
     };
     save("one", &profile).unwrap();
+    save(
+        "two",
+        &ProfileData {
+            version: "2.0".into(),
+            username: "Alex".into(),
+            fabric: false,
+        },
+    )
+    .unwrap();
+    set_active_profile("one").unwrap();
+    let list = profile_list().unwrap();
+    assert!(list.contains("one (active)  Minecraft 1.0  Fabric"));
+    assert!(list.contains("two  Minecraft 2.0  Vanilla"));
+    assert!(profile_show("two").unwrap().contains("Active profile: one"));
     let empty_output = profile_show("one").unwrap();
-    assert!(empty_output.contains("Profile: one"));
+    assert!(empty_output.contains("Profile: one (active)"));
     assert!(empty_output.contains("Minecraft version: 1.0"));
     assert!(empty_output.contains("Username: Alex"));
     assert!(empty_output.contains("Fabric: enabled"));
@@ -1506,14 +1658,72 @@ fn profile_show_lists_only_installed_managed_projects() {
         .unwrap()
         .transaction(|tx| {
             let key = project_key("one", "iris-id");
+            let dependency = project_key("one", "sodium-id");
             tx.upsert_node(&key, None)?;
+            tx.upsert_node(&dependency, None)?;
+            tx.replace_dependencies(&key, &[dependency])?;
             tx.set_root(&project_root("one", "iris-id"), &key, true)
         })
         .unwrap();
     let output = profile_show("one").unwrap();
-    assert!(output.contains("iris  manual"));
-    assert!(output.contains("sodium  automatic"));
+    assert!(output.contains("  iris  manual\n    sodium  automatic"));
     assert!(!output.contains("{\"version\""));
+}
+
+#[test]
+fn profile_show_renders_shared_dependencies_cycles_and_disconnected_projects() {
+    let _home = Home::new();
+    dependency_profile("one");
+    let projects: Vec<_> = ["a", "b", "c", "d", "orphan"]
+        .into_iter()
+        .map(|id| ManagedProject {
+            id: id.into(),
+            slug: id.into(),
+            category: "mod".into(),
+            filename: format!("{id}.jar"),
+            sha1: "0".repeat(40),
+            version_id: None,
+        })
+        .collect();
+    save_managed("one", &projects).unwrap();
+    graph()
+        .unwrap()
+        .transaction(|tx| {
+            for project in &projects {
+                tx.upsert_node(&project_key("one", &project.id), None)?;
+            }
+            for (parent, children) in [
+                ("a", vec!["b"]),
+                ("b", vec!["c"]),
+                ("c", vec!["a"]),
+                ("d", vec!["b"]),
+            ] {
+                tx.replace_dependencies(
+                    &project_key("one", parent),
+                    &children
+                        .into_iter()
+                        .map(|id| project_key("one", id))
+                        .collect::<Vec<_>>(),
+                )?;
+            }
+            for id in ["a", "d"] {
+                tx.set_root(&project_root("one", id), &project_key("one", id), true)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let output = profile_show("one").unwrap();
+    assert!(
+        output.contains(
+            "  a  manual\n    b  automatic\n      c  automatic\n        a  manual (cycle)"
+        ),
+        "{output}"
+    );
+    assert!(
+        output.contains("  d  manual\n    b  automatic (see above)"),
+        "{output}"
+    );
+    assert!(output.contains("  orphan  automatic"), "{output}");
 }
 
 #[test]
@@ -1627,8 +1837,22 @@ fn manifest_refresh_falls_back_to_valid_cache() {
     let cache = root().unwrap().join("store/version_manifest_v2.json");
     assert!(cache.is_file());
     // A server with no manifest returns 404; the previously refreshed cache remains usable.
-    let unavailable = Client::test(Fixture::new(HashMap::new()).base.clone());
+    let missing = Fixture::new(HashMap::new());
+    let unavailable = Client::test(missing.base.clone());
     assert_eq!(manifest(&unavailable).unwrap().versions[0].id, "1.0");
+    assert_eq!(
+        missing
+            .requests
+            .lock()
+            .unwrap()
+            .get("/mc/game/version_manifest_v2.json"),
+        Some(&1)
+    );
+
+    fs::write(&cache, b"not json").unwrap();
+    assert!(manifest(&unavailable).is_err());
+    fs::remove_file(&cache).unwrap();
+    assert!(manifest(&unavailable).is_err());
 }
 
 #[test]
@@ -2532,18 +2756,17 @@ fn legacy_arguments_preserve_quoted_values() {
 }
 #[test]
 fn profile_roundtrip() {
+    let _home = Home::new();
     let p = ProfileData {
         version: "1.20.1".into(),
         username: "Alex".into(),
         fabric: true,
-        ..Default::default()
     };
-    assert_eq!(
-        serde_json::from_str::<ProfileData>(&serde_json::to_string(&p).unwrap())
-            .unwrap()
-            .version,
-        "1.20.1"
-    );
+    save("survival", &p).unwrap();
+    let stored = load("survival").unwrap();
+    assert_eq!(stored.version, "1.20.1");
+    assert_eq!(stored.username, "Alex");
+    assert!(stored.fabric);
 }
 
 #[test]

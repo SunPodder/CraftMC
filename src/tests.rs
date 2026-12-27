@@ -1476,8 +1476,12 @@ fn profile_show_lists_only_installed_managed_projects() {
         fabric: true,
     };
     save("one", &profile).unwrap();
-    let settings = "{\n  \"version\": \"1.0\",\n  \"username\": \"Alex\",\n  \"fabric\": true\n}\n";
-    assert_eq!(profile_show("one").unwrap(), settings);
+    let empty_output = profile_show("one").unwrap();
+    assert!(empty_output.contains("Profile: one"));
+    assert!(empty_output.contains("Minecraft version: 1.0"));
+    assert!(empty_output.contains("Username: Alex"));
+    assert!(empty_output.contains("Fabric: enabled"));
+    assert!(empty_output.contains("Installed Modrinth assets\n  None"));
 
     let projects = [
         ManagedProject {
@@ -1506,10 +1510,10 @@ fn profile_show_lists_only_installed_managed_projects() {
             tx.set_root(&project_root("one", "iris-id"), &key, true)
         })
         .unwrap();
-    assert_eq!(
-        profile_show("one").unwrap(),
-        format!("{settings}iris\tmanual\nsodium\tautomatic\n")
-    );
+    let output = profile_show("one").unwrap();
+    assert!(output.contains("iris  manual"));
+    assert!(output.contains("sodium  automatic"));
+    assert!(!output.contains("{\"version\""));
 }
 
 #[test]

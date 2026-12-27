@@ -46,38 +46,40 @@ pub(super) fn validate_name(n: &str) -> Result<()> {
     }
     Ok(())
 }
-#[cfg(unix)]
 pub(super) fn create_managed_file(store: &Path, path: &Path) -> Result<()> {
-    std::os::unix::fs::symlink(store, path)?;
-    Ok(())
-}
-
-#[cfg(windows)]
-pub(super) fn create_managed_file(store: &Path, path: &Path) -> Result<()> {
-    let mut source = fs::File::open(store)?;
-    let mut destination = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)?;
-    if let Err(error) = std::io::copy(&mut source, &mut destination) {
-        drop(destination);
-        let _ = fs::remove_file(path);
-        return Err(error.into());
-    }
+    fs::hard_link(store, path)?;
     Ok(())
 }
 
 pub(super) fn managed_file_matches(path: &Path, store: &Path, sha1: &str) -> Result<bool> {
+    let path_metadata = fs::symlink_metadata(path)?;
+    if !path_metadata.file_type().is_file() {
+        return Ok(false);
+    }
+    let store_metadata = match fs::symlink_metadata(store) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(file_sha1(path)?.eq_ignore_ascii_case(sha1));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if !store_metadata.file_type().is_file() {
+        return Ok(false);
+    }
+
     #[cfg(unix)]
     {
-        let _ = sha1;
-        Ok(fs::read_link(path)? == store)
+        use std::os::unix::fs::MetadataExt;
+        Ok(path_metadata.dev() == store_metadata.dev()
+            && path_metadata.ino() == store_metadata.ino())
     }
     #[cfg(windows)]
     {
-        let _ = store;
-        let metadata = fs::symlink_metadata(path)?;
-        Ok(metadata.file_type().is_file() && file_sha1(path)?.eq_ignore_ascii_case(sha1))
+        use std::os::windows::fs::MetadataExt;
+        Ok(path_metadata.volume_serial_number().is_some()
+            && path_metadata.volume_serial_number() == store_metadata.volume_serial_number()
+            && path_metadata.file_index().is_some()
+            && path_metadata.file_index() == store_metadata.file_index())
     }
 }
 

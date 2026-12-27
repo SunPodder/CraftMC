@@ -70,7 +70,18 @@ pub(super) fn repair_profiles() -> Result<()> {
             match fs::symlink_metadata(&link) {
                 Ok(_) => {
                     if !managed_file_matches(&link, &store, &project.sha1).unwrap_or(false) {
-                        conflicts.push(link);
+                        let valid_file = fs::symlink_metadata(&link)
+                            .is_ok_and(|metadata| metadata.file_type().is_file())
+                            && file_sha1(&link)
+                                .is_ok_and(|sha1| sha1.eq_ignore_ascii_case(&project.sha1));
+                        if valid_file {
+                            fs::remove_file(&link)?;
+                            create_managed_file(&store, &link).with_context(|| {
+                                format!("cannot restore managed file {}", link.display())
+                            })?;
+                        } else {
+                            conflicts.push(link);
+                        }
                     }
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {

@@ -979,6 +979,53 @@ fn dependency_profile(name: &str) {
 }
 
 #[test]
+fn managed_project_files_are_hardlinks_to_store() {
+    let _home = Home::new();
+    let store = root().unwrap().join("store/modrinth/file.jar");
+    let managed = profile_path("one").unwrap().join("game/mods/file.jar");
+    fs::create_dir_all(store.parent().unwrap()).unwrap();
+    fs::create_dir_all(managed.parent().unwrap()).unwrap();
+    fs::write(&store, b"fixture").unwrap();
+
+    create_managed_file(&store, &managed).unwrap();
+    assert!(managed_file_matches(&managed, &store, &sha(b"fixture")).unwrap());
+    #[cfg(unix)]
+    {
+        let symlink = managed.with_file_name("symlink.jar");
+        std::os::unix::fs::symlink(&store, &symlink).unwrap();
+        assert!(!managed_file_matches(&symlink, &store, &sha(b"fixture")).unwrap());
+    }
+    fs::write(&managed, b"updated through hardlink").unwrap();
+    assert_eq!(fs::read(&store).unwrap(), b"updated through hardlink");
+}
+
+#[test]
+fn repair_relinks_valid_managed_files_to_repaired_store() {
+    let _home = Home::new();
+    dependency_profile("one");
+    let project = ManagedProject {
+        id: "fixture".into(),
+        slug: "fixture".into(),
+        category: "mod".into(),
+        filename: "fixture.jar".into(),
+        sha1: sha(b"fixture"),
+        version_id: None,
+    };
+    save_managed("one", &[project.clone()]).unwrap();
+    let (link, store) = managed_paths("one", &project).unwrap();
+    fs::create_dir_all(store.parent().unwrap()).unwrap();
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    fs::write(&store, b"fixture").unwrap();
+    create_managed_file(&store, &link).unwrap();
+
+    fs::remove_file(&store).unwrap();
+    fs::write(&store, b"fixture").unwrap();
+    repair_profiles().unwrap();
+
+    assert!(managed_file_matches(&link, &store, &project.sha1).unwrap());
+}
+
+#[test]
 fn modrinth_dependencies_are_recursive_reused_and_cycle_safe() {
     let _home = Home::new();
     dependency_profile("one");
@@ -1253,6 +1300,7 @@ fn modrinth_explicit_add_trusts_indexed_automatic_dependency() {
     fs::write(&store, b"corrupt").unwrap();
     add_project(&client, "one", "iris", false).unwrap();
     assert_eq!(fs::read(&store).unwrap(), b"corrupt");
+    fs::write(&store, b"sodium").unwrap();
     fs::remove_file(&store).unwrap();
     add_project(&client, "one", "sodium", false).unwrap();
     assert!(!store.exists());

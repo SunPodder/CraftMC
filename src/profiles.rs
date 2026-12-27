@@ -174,6 +174,29 @@ pub(super) fn save(name: &str, p: &ProfileData) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn profile_list() -> Result<String> {
+    use std::fmt::Write as _;
+
+    let active = selected_profile()?;
+    let mut output = String::new();
+    for name in list_profiles()? {
+        let profile = load(&name)?;
+        writeln!(
+            output,
+            "{}{}  Minecraft {}  {}",
+            name,
+            if active.as_deref() == Some(&name) {
+                " (active)"
+            } else {
+                ""
+            },
+            profile.version,
+            if profile.fabric { "Fabric" } else { "Vanilla" }
+        )?;
+    }
+    Ok(output)
+}
+
 pub(super) fn profile_show(name: &str) -> Result<String> {
     use std::fmt::Write as _;
 
@@ -181,7 +204,21 @@ pub(super) fn profile_show(name: &str) -> Result<String> {
     let title = console::Style::new().bold().cyan();
     let label = console::Style::new().bold();
     let value = console::Style::new().white();
-    let mut output = format!("{}\n", title.apply_to(format!("Profile: {name}")));
+    let active = selected_profile()?;
+    let heading = if active.as_deref() == Some(name) {
+        format!("Profile: {name} (active)")
+    } else {
+        format!("Profile: {name}")
+    };
+    let mut output = format!("{}\n", title.apply_to(heading));
+    if let Some(active) = active.as_deref().filter(|active| *active != name) {
+        writeln!(
+            output,
+            "  {} {}",
+            label.apply_to("Active profile:"),
+            value.apply_to(active)
+        )?;
+    }
     writeln!(
         output,
         "  {} {}",
@@ -207,25 +244,104 @@ pub(super) fn profile_show(name: &str) -> Result<String> {
 
     graph()?.transaction(|tx| {
         let roots = tx.roots()?;
-        let projects = managed_projects_on(tx.transaction, name)?;
+        let mut projects = managed_projects_on(tx.transaction, name)?;
+        projects.sort_by(|a, b| a.slug.cmp(&b.slug).then(a.id.cmp(&b.id)));
         writeln!(output, "\n{}", title.apply_to("Installed Modrinth assets"))?;
         if projects.is_empty() {
             writeln!(output, "  {}", console::Style::new().dim().apply_to("None"))?;
         } else {
-            for project in projects {
-                let manual = roots
+            let keys: Vec<_> = projects.iter().map(|p| project_key(name, &p.id)).collect();
+            let manual: Vec<_> = projects
+                .iter()
+                .map(|p| {
+                    roots
+                        .iter()
+                        .any(|r| r.root == project_root(name, &p.id) && r.manual)
+                })
+                .collect();
+            let mut children = vec![Vec::new(); projects.len()];
+            for (index, key) in keys.iter().enumerate() {
+                let dependencies = tx.dependencies(key)?;
+                children[index] = keys
                     .iter()
-                    .any(|r| r.root == project_root(name, &project.id) && r.manual);
+                    .enumerate()
+                    .filter_map(|(child, key)| dependencies.contains(key).then_some(child))
+                    .collect();
+            }
+            fn render(
+                output: &mut String,
+                index: usize,
+                depth: usize,
+                projects: &[ManagedProject],
+                manual: &[bool],
+                children: &[Vec<usize>],
+                visited: &mut [bool],
+                path: &mut [bool],
+            ) -> Result<()> {
+                let cycle = path[index];
+                let repeated = visited[index];
                 writeln!(
                     output,
-                    "  {}  {}",
-                    value.apply_to(project.slug),
-                    console::Style::new().dim().apply_to(if manual {
-                        "manual"
+                    "  {}{}  {}{}",
+                    "  ".repeat(depth),
+                    projects[index].slug,
+                    if manual[index] { "manual" } else { "automatic" },
+                    if cycle {
+                        " (cycle)"
+                    } else if repeated {
+                        " (see above)"
                     } else {
-                        "automatic"
-                    })
+                        ""
+                    }
                 )?;
+                visited[index] = true;
+                if !cycle && !repeated {
+                    path[index] = true;
+                    for &child in &children[index] {
+                        render(
+                            output,
+                            child,
+                            depth + 1,
+                            projects,
+                            manual,
+                            children,
+                            visited,
+                            path,
+                        )?;
+                    }
+                    path[index] = false;
+                }
+                Ok(())
+            }
+            let mut visited = vec![false; projects.len()];
+            let mut path = vec![false; projects.len()];
+            for index in 0..projects.len() {
+                if manual[index] {
+                    render(
+                        &mut output,
+                        index,
+                        0,
+                        &projects,
+                        &manual,
+                        &children,
+                        &mut visited,
+                        &mut path,
+                    )?;
+                }
+            }
+            for index in 0..projects.len() {
+                if !visited[index] {
+                    render(
+                        &mut output,
+                        index,
+                        0,
+                        &projects,
+                        &manual,
+                        &children,
+                        &mut visited,
+                        &mut path,
+                    )?;
+                }
             }
         }
         Ok(())

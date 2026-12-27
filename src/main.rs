@@ -73,7 +73,7 @@ enum VersionSort {
 enum Version {
     #[command(
         about = "List available Minecraft releases or indexed installed versions",
-        long_about = "List available Minecraft releases or indexed installed versions. Installed versions are highlighted in green."
+        long_about = "List the latest 10 matching Minecraft releases by default. Use QUERY, --sort, or --all to filter or order results, and --limit to show more matches. --installed lists indexed versions offline without a default limit. Installed versions are highlighted in green."
     )]
     List {
         #[arg(
@@ -151,7 +151,8 @@ enum Top {
     #[command(about = "Launch a profile using its offline username")]
     Launch {
         #[arg(
-            value_name = "PROFILE",
+            long = "profile",
+            value_name = "NAME",
             help = "Profile name; defaults to the active profile"
         )]
         name: Option<String>,
@@ -250,17 +251,16 @@ enum Profile {
     #[command(about = "Show profile settings and installed Modrinth projects")]
     Show {
         #[arg(
+            long = "profile",
             value_name = "NAME",
             help = "Profile name; defaults to the active profile"
         )]
         name: Option<String>,
     },
-    #[command(
-        about = "Change a profile to another installed version",
-        allow_missing_positional = true
-    )]
+    #[command(about = "Change a profile to another installed version")]
     SetVersion {
         #[arg(
+            long = "profile",
             value_name = "NAME",
             help = "Profile name; defaults to the active profile"
         )]
@@ -274,17 +274,16 @@ enum Profile {
     #[command(about = "Delete a profile and clean up unreferenced shared files")]
     Delete {
         #[arg(
+            long = "profile",
             value_name = "NAME",
             help = "Profile name; defaults to the active profile"
         )]
         name: Option<String>,
     },
-    #[command(
-        about = "Enable or disable the stable Fabric loader for a profile",
-        allow_missing_positional = true
-    )]
+    #[command(about = "Enable or disable the stable Fabric loader for a profile")]
     Fabric {
         #[arg(
+            long = "profile",
             value_name = "NAME",
             help = "Profile name; defaults to the active profile"
         )]
@@ -305,10 +304,10 @@ fn list_versions(
     release_only: bool,
     sort: VersionSort,
     limit: Option<usize>,
-) -> Result<Vec<(String, String, bool)>> {
+) -> Result<(Vec<(String, String, bool)>, bool)> {
     let query = query.map(|q| q.to_lowercase());
     let matches = |id: &str| query.as_ref().is_none_or(|q| id.to_lowercase().contains(q));
-    let limit = limit.unwrap_or(usize::MAX);
+    let limit = limit.unwrap_or(if installed { usize::MAX } else { 10 });
     if installed {
         return graph()?.transaction(|tx| {
             let mut versions = std::collections::BTreeMap::new();
@@ -319,11 +318,13 @@ fn list_versions(
                     }
                 }
             }
-            Ok(versions
+            let truncated = versions.len() > limit;
+            let versions = versions
                 .into_iter()
                 .take(limit)
                 .map(|(id, manual)| (id, if manual { "manual" } else { "automatic" }.into(), true))
-                .collect())
+                .collect();
+            Ok((versions, truncated))
         });
     }
     let mut progress = InstallProgress::with_title("Fetching Minecraft versions", "")?;
@@ -340,15 +341,17 @@ fn list_versions(
         VersionSort::Oldest => versions.sort_by(|a, b| a.release_time.cmp(&b.release_time)),
         VersionSort::Id => versions.sort_by(|a, b| a.id.cmp(&b.id)),
     }
+    let truncated = versions.len() > limit;
     graph()?.transaction(|tx| {
-        versions
+        let versions = versions
             .into_iter()
             .take(limit)
             .map(|v| {
                 let installed = tx.contains_node(&version_key(&v.id))?;
                 Ok((v.id, v.kind, installed))
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        Ok((versions, truncated))
     })
 }
 
@@ -364,9 +367,13 @@ fn main() -> Result<()> {
                 sort,
                 limit,
             } => {
-                version_grid::print_version_grid(&list_versions(
-                    &c, installed, query, !all, sort, limit,
-                )?);
+                let (versions, truncated) = list_versions(&c, installed, query, !all, sort, limit)?;
+                version_grid::print_version_grid(&versions);
+                if truncated && !installed && limit.is_none() {
+                    println!(
+                        "Showing the first 10 results; use --limit COUNT to show more matches."
+                    );
+                }
             }
             Version::Install { id } => {
                 install(&c, &id)?;
@@ -425,18 +432,7 @@ fn main() -> Result<()> {
                 println!("Created {name}")
             }
             Profile::List => {
-                let active = selected_profile()?;
-                for name in list_profiles()? {
-                    println!(
-                        "{}{}",
-                        name,
-                        if active.as_deref() == Some(&name) {
-                            " (active)"
-                        } else {
-                            ""
-                        }
-                    );
-                }
+                print!("{}", profile_list()?);
             }
             Profile::Use { name } => {
                 set_active_profile(&name)?;

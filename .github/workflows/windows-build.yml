@@ -1,0 +1,31 @@
+name: Windows build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Windows executable
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build release executable
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Upload executable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: craftmc-windows-x86_64
+          path: target/x86_64-pc-windows-msvc/release/craftmc.exe
+          if-no-files-found: error
+          retention-days: 14

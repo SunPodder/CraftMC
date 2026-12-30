@@ -174,6 +174,13 @@ pub(super) fn save(name: &str, p: &ProfileData) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn set_username(name: &str, username: &str) -> Result<()> {
+    validate_name(username)?;
+    let mut profile = load(name)?;
+    profile.username = username.to_owned();
+    save(name, &profile)
+}
+
 pub(super) fn profile_list() -> Result<String> {
     use std::fmt::Write as _;
 

@@ -1806,6 +1806,32 @@ fn profile_configuration_and_managed_projects_survive_game_directory_removal() {
 }
 
 #[test]
+fn set_username_updates_only_the_selected_profile() {
+    let _home = Home::new();
+    for (name, username, fabric) in [("one", "Alex", true), ("two", "Blair", false)] {
+        save(
+            name,
+            &ProfileData {
+                version: "1.20.1".into(),
+                username: username.into(),
+                fabric,
+            },
+        )
+        .unwrap();
+    }
+
+    set_username("one", "NewPlayer").unwrap();
+
+    let updated = load("one").unwrap();
+    assert_eq!(updated.username, "NewPlayer");
+    assert_eq!(updated.version, "1.20.1");
+    assert!(updated.fabric);
+    assert_eq!(load("two").unwrap().username, "Blair");
+    assert!(set_username("one", "not valid").is_err());
+    assert!(set_username("missing", "NewPlayer").is_err());
+}
+
+#[test]
 fn active_profile_must_exist() {
     let _home = Home::new();
     assert!(active_profile(None).is_err());

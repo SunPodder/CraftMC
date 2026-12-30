@@ -148,6 +148,9 @@ enum Top {
         #[command(subcommand)]
         command: Project,
     },
+    #[cfg(target_os = "windows")]
+    #[command(about = "Create a Windows desktop shortcut for launching the active profile")]
+    Shortcut,
     #[command(about = "Launch a profile using its offline username")]
     Launch {
         #[arg(
@@ -271,6 +274,17 @@ enum Profile {
         )]
         version: String,
     },
+    #[command(about = "Change the saved offline username for a profile")]
+    SetUsername {
+        #[arg(
+            long = "profile",
+            value_name = "NAME",
+            help = "Profile name; defaults to the active profile"
+        )]
+        name: Option<String>,
+        #[arg(value_name = "USERNAME", help = "New offline in-game username")]
+        username: String,
+    },
     #[command(about = "Delete a profile and clean up unreferenced shared files")]
     Delete {
         #[arg(
@@ -353,6 +367,47 @@ fn list_versions(
             .collect::<Result<Vec<_>>>()?;
         Ok((versions, truncated))
     })
+}
+
+#[cfg(target_os = "windows")]
+fn create_windows_shortcut(c: &Client) -> Result<()> {
+    const ICON_URL: &str = "https://www.minecraft.net/etc/clientlibs/minecraftnet/clientlibs/clientlib-site/resources/favicon.ico";
+
+    let desktop = dirs::desktop_dir().context("cannot resolve Windows desktop directory")?;
+    let shortcut = desktop.join("Minecraft (craftmc).lnk");
+    let icon = root()?.join("store/minecraft.ico");
+    let executable = std::env::current_exe().context("cannot resolve craftmc executable path")?;
+
+    let progress = InstallProgress::with_title("Creating Minecraft desktop shortcut", "")?;
+    progress.resolving("Fetching official Minecraft icon", Some(ICON_URL));
+    download_with_progress(
+        c,
+        ICON_URL,
+        &icon,
+        None,
+        None,
+        "Minecraft icon",
+        Some(&progress),
+    )?;
+    progress.finish_with_message("Minecraft icon ready");
+
+    let status = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$shell = New-Object -ComObject WScript.Shell; $shortcut = $shell.CreateShortcut($env:CRAFTMC_SHORTCUT); $shortcut.TargetPath = $env:CRAFTMC_EXE; $shortcut.Arguments = 'launch'; $shortcut.IconLocation = $env:CRAFTMC_ICON; $shortcut.Save()",
+        ])
+        .env("CRAFTMC_SHORTCUT", shortcut.as_os_str())
+        .env("CRAFTMC_EXE", executable.as_os_str())
+        .env("CRAFTMC_ICON", icon.as_os_str())
+        .status()
+        .context("failed to run PowerShell to create the desktop shortcut")?;
+    if !status.success() {
+        bail!("PowerShell failed to create the desktop shortcut")
+    }
+    println!("Created {}", shortcut.display());
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -470,6 +525,11 @@ fn main() -> Result<()> {
                 save(&name, &p)?;
                 set_profile_roots(&name, &p)?;
             }
+            Profile::SetUsername { name, username } => {
+                let name = active_profile(name)?;
+                set_username(&name, &username)?;
+                println!("Updated username for {name}");
+            }
             Profile::Delete { name } => {
                 let name = active_profile(name)?;
                 graph()?.transaction(|tx| {
@@ -525,6 +585,8 @@ fn main() -> Result<()> {
                 }
             }
         },
+        #[cfg(target_os = "windows")]
+        Top::Shortcut => create_windows_shortcut(&c)?,
         Top::Launch { name, username } => {
             let name = active_profile(name)?;
             std::process::exit(do_launch(&name, username.as_deref())?)

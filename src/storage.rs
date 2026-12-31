@@ -75,11 +75,11 @@ pub(super) fn managed_file_matches(path: &Path, store: &Path, sha1: &str) -> Res
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
-        Ok(path_metadata.volume_serial_number().is_some()
-            && path_metadata.volume_serial_number() == store_metadata.volume_serial_number()
-            && path_metadata.file_index().is_some()
-            && path_metadata.file_index() == store_metadata.file_index())
+        // Stable std APIs do not expose Windows file identity on all supported toolchains.
+        // Hardlinks have identical contents and size; compare these after checking metadata.
+        Ok(path_metadata.len() == store_metadata.len()
+            && file_sha1(path)?.eq_ignore_ascii_case(sha1)
+            && file_sha1(store)?.eq_ignore_ascii_case(sha1))
     }
 }
 

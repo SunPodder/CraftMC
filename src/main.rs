@@ -151,6 +151,9 @@ enum Top {
     #[cfg(target_os = "windows")]
     #[command(about = "Create a Windows desktop shortcut for launching the active profile")]
     Shortcut,
+    #[cfg(target_os = "linux")]
+    #[command(about = "Install a Linux application menu shortcut for launching the active profile")]
+    Shortcut,
     #[command(about = "Launch a profile using its offline username")]
     Launch {
         #[arg(
@@ -369,16 +372,59 @@ fn list_versions(
     })
 }
 
+#[cfg(target_os = "linux")]
+fn create_linux_menu_entry(c: &Client) -> Result<()> {
+    const ICON_URL: &str = "https://www.minecraft.net/etc.clientlibs/minecraftnet/clientlibs/clientlib-site/resources/favicon.ico";
+
+    let applications = dirs::data_dir()
+        .context("cannot resolve user data directory")?
+        .join("applications");
+    let entry = applications.join("craftmc.desktop");
+    let icon = root()?.join("store/minecraft.ico");
+    let executable = std::env::current_exe().context("cannot resolve craftmc executable path")?;
+
+    let mut progress = InstallProgress::with_title("Installing CraftMC shortcut", "")?;
+    progress.plan([None]);
+    progress.resolving("Fetching official Minecraft icon", Some(ICON_URL));
+    download_with_progress(
+        c,
+        ICON_URL,
+        &icon,
+        None,
+        None,
+        "Minecraft icon",
+        Some(&progress),
+    )?;
+    progress.finish_with_message("Minecraft icon ready");
+
+    let escaped_executable = executable
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('$', "\\$")
+        .replace('`', "\\`");
+    let escaped_icon = icon
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace(' ', "\\s");
+    let contents = format!(
+        "[Desktop Entry]\nType=Application\nName=CraftMC\nComment=Launch the active Minecraft profile\nExec=\"{escaped_executable}\" launch\nIcon={escaped_icon}\nTerminal=false\nCategories=Game;\n"
+    );
+    atomic(&entry, contents.as_bytes())?;
+    println!("Created {}", entry.display());
+    Ok(())
+}
+
 #[cfg(target_os = "windows")]
 fn create_windows_shortcut(c: &Client) -> Result<()> {
-    const ICON_URL: &str = "https://www.minecraft.net/etc/clientlibs/minecraftnet/clientlibs/clientlib-site/resources/favicon.ico";
+    const ICON_URL: &str = "https://www.minecraft.net/etc.clientlibs/minecraftnet/clientlibs/clientlib-site/resources/favicon.ico";
 
     let desktop = dirs::desktop_dir().context("cannot resolve Windows desktop directory")?;
     let shortcut = desktop.join("Minecraft (craftmc).lnk");
     let icon = root()?.join("store/minecraft.ico");
     let executable = std::env::current_exe().context("cannot resolve craftmc executable path")?;
 
-    let progress = InstallProgress::with_title("Creating Minecraft desktop shortcut", "")?;
+    let mut progress = InstallProgress::with_title("Creating Minecraft desktop shortcut", "")?;
     progress.resolving("Fetching official Minecraft icon", Some(ICON_URL));
     download_with_progress(
         c,
@@ -587,6 +633,8 @@ fn main() -> Result<()> {
         },
         #[cfg(target_os = "windows")]
         Top::Shortcut => create_windows_shortcut(&c)?,
+        #[cfg(target_os = "linux")]
+        Top::Shortcut => create_linux_menu_entry(&c)?,
         Top::Launch { name, username } => {
             let name = active_profile(name)?;
             std::process::exit(do_launch(&name, username.as_deref())?)

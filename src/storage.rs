@@ -75,11 +75,7 @@ pub(super) fn managed_file_matches(path: &Path, store: &Path, sha1: &str) -> Res
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
-        Ok(path_metadata.volume_serial_number().is_some()
-            && path_metadata.volume_serial_number() == store_metadata.volume_serial_number()
-            && path_metadata.file_index().is_some()
-            && path_metadata.file_index() == store_metadata.file_index())
+        Ok(file_sha1(path)?.eq_ignore_ascii_case(sha1))
     }
 }
 

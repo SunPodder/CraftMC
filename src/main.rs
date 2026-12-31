@@ -378,7 +378,7 @@ fn create_windows_shortcut(c: &Client) -> Result<()> {
     let icon = root()?.join("store/minecraft.ico");
     let executable = std::env::current_exe().context("cannot resolve craftmc executable path")?;
 
-    let progress = InstallProgress::with_title("Creating Minecraft desktop shortcut", "")?;
+    let mut progress = InstallProgress::with_title("Creating Minecraft desktop shortcut", "")?;
     progress.resolving("Fetching official Minecraft icon", Some(ICON_URL));
     download_with_progress(
         c,

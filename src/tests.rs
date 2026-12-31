@@ -1137,6 +1137,22 @@ fn managed_project_files_are_hardlinks_to_store() {
     assert_eq!(fs::read(&store).unwrap(), b"updated through hardlink");
 }
 
+#[cfg(windows)]
+#[test]
+fn managed_project_copies_match_store_hash() {
+    let _home = Home::new();
+    let store = root().unwrap().join("store/modrinth/file.jar");
+    let managed = profile_path("one").unwrap().join("game/mods/file.jar");
+    fs::create_dir_all(store.parent().unwrap()).unwrap();
+    fs::create_dir_all(managed.parent().unwrap()).unwrap();
+    fs::write(&store, b"fixture").unwrap();
+    fs::copy(&store, &managed).unwrap();
+
+    assert!(managed_file_matches(&managed, &store, &sha(b"fixture")).unwrap());
+    fs::write(&managed, b"modified").unwrap();
+    assert!(!managed_file_matches(&managed, &store, &sha(b"fixture")).unwrap());
+}
+
 #[test]
 fn repair_relinks_valid_managed_files_to_repaired_store() {
     let _home = Home::new();
